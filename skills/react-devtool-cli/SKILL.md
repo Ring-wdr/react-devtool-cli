@@ -1,85 +1,79 @@
 ---
 name: react-devtool-cli
-description: Operate and troubleshoot the published `rdt` CLI outside the source repo. Use when a user wants help installing `react-devtool-cli`, opening or attaching sessions, checking session status, closing sessions, collecting tree snapshots, inspecting or picking nodes, running profiler flows, exporting profiler data, interpreting `session doctor`, comparing custom vs DevTools-aligned engine output, or understanding CLI trust boundaries. Also use when the user mentions React performance debugging, component tree inspection, or Playwright-based React tooling.
+description: Inspect and profile a live React app with the `rdt` CLI or its MCP tools. Use when debugging React UI in a real browser, finding which component renders something and where it is defined, reading live props, state, or hooks, explaining why components re-render, finding avoidable renders, or verifying that a change reduced them. Also use for installing `react-devtool-cli`, setting up `rdt mcp`, or recovering from rdt errors.
 ---
 
 # React Devtool CLI
 
-## Overview
+`rdt` opens a React app in a real browser and reads React's own component tree. Use it when reading the source is not enough: to see live state, to learn why something rendered, or to prove that a fix worked.
 
-Use this skill for installed-CLI workflows used by real end users after distribution. Prefer published `rdt` commands and bundled references; if the task requires changing source code, validating `test-app/`, or editing repository docs, switch to `react-devtool-cli-repo` instead.
+To change the `rdt` source code itself, use the `react-devtool-cli-repo` skill instead.
 
-Requires Node.js >= 22.
+## Before you start
 
-## Start Here
+- You need Node.js 22 or later, and the app's **development** server running. Production builds have no component names, source locations, or durations.
+- Use `rdt`, or `npx react-devtool-cli` if it is not installed. If `rdt` MCP tools are available, use them: `rdt tree outline` is `tree_outline`, and so on.
+- Close every session you open.
 
-- Read [references/cli-workflows.md](references/cli-workflows.md) before giving commands or interpreting output.
-- Confirm whether the user has `rdt` on `PATH` or should use `npx react-devtool-cli`.
-- Choose the transport that matches the environment:
-  - `session open` for local browser launch.
-  - `session connect` for an existing Playwright `wsEndpoint`.
-  - `session attach` for an existing Chromium CDP endpoint.
+## Look at a screen
 
-## Default Operator Workflow
+```bash
+rdt session open --url http://localhost:3000
+rdt tree outline --format text
+rdt node inspect <nodeId> --snapshot <snapshotId> --format compact
+rdt session close
+```
 
-1. Confirm how the app is launched and which transport the user can provide.
-2. Start or connect a session.
-3. Run `session doctor` before deep inspection or helper-based work.
-4. Prefer `--engine auto` unless the user explicitly wants to force `custom` or `devtools`.
-5. Collect a tree with `tree get` and persist `snapshotId`.
-6. Use snapshot-aware node commands with the same `snapshotId`.
-7. For interactive selection, use `node pick` to let the user click a component in the browser.
-8. Run profiler commands only after a reproducible user interaction is defined.
-9. Prefer `primaryUpdateCommitId` or `recommendedCommitIds` over blindly drilling into `commit-1`.
-10. Use `profiler export` with `--compress` to save profiler data for later comparison.
-11. Use `session status` to check session health and `session close` to clean up when done.
+- Start with `tree outline`. Do not start with `tree get`: it returns every DOM node and can be megabytes.
+- `definedIn` is in the component's own body, so edit there. `source` is where its parent created it.
+- To find a component by name, use `rdt node search <name> --format compact`.
+- Pass `--format compact` whenever you read the JSON yourself.
 
-## Command Reference
+## Reproduce something
 
-### Session
-- `session open` — Launch a local Playwright-managed browser session
-- `session connect` — Connect to a remote Playwright WebSocket endpoint
-- `session attach` — Connect to an existing Chromium CDP target
-- `session status` — Check current session state
-- `session doctor` — Diagnose runtime readiness and trust boundaries
-- `session close` — Gracefully close or force-kill a session
+```bash
+rdt interact click --role button --name "Save" --strict
+rdt interact wait --component Toast
+rdt page logs --level error
+```
 
-### Inspection
-- `tree get` — Collect a component tree snapshot (returns `snapshotId`)
-- `node search` — Find nodes by display name within a snapshot
-- `node inspect` — Inspect a specific node (supports `--commit` for profiler context)
-- `node highlight` — Highlight a node in the browser
-- `node pick` — Interactively select a node by clicking in the browser
-- `source reveal` — Open the source file for a node in the editor
+An action confirms only that input was sent. Always follow it with `interact wait`, an inspection, or a log check before you claim that it worked.
 
-### Interaction
-- `interact click` — Click a DOM element by CSS selector
-- `interact type` — Type text into an element
-- `interact press` — Press a keyboard key
-- `interact wait` — Wait for a duration
+## Explain and fix renders
 
-### Profiler
-- `profiler start` — Begin profiling (accepts `--profile-id`)
-- `profiler stop` — Stop the current profiling session
-- `profiler summary` — Get commit count, node ranges, measurement modes
-- `profiler commits` — List all captured commits
-- `profiler commit` — Detailed analysis for a specific commit
-- `profiler ranked` — Ranked component analysis (accepts `--limit`)
-- `profiler flamegraph` — Flamegraph visualization for a commit
-- `profiler compare` — Compare two profiles by id or exported file path
-- `profiler export` — Export profiler events as NDJSON (accepts `--output`, `--compress`)
+```bash
+rdt profiler start
+rdt interact click --selector "#target"
+rdt profiler stop
+rdt profiler report --format compact
+rdt profiler export --output before.jsonl
+```
 
-## Interpretation Rules
+Record one interaction at a time. Edit the code, then prove the result with the same interaction:
 
-- Persist `snapshotId` from `tree get` and reuse it for `node search`, `node inspect`, `node highlight`, and `source reveal`.
-- If `snapshot-expired` appears, recollect the tree and do not reuse old node ids.
-- Read `observationLevel`, `limitations`, and `runtimeWarnings` literally.
-- Read `selectedEngine`, `engineFallback`, and `devtoolsCapabilities` literally before making profiler claims.
-- Read `commitKind`, `isLikelyInitialMount`, `isInteractionCandidate`, `primaryUpdateCommitId`, and `recommendedCommitIds` literally before choosing a profiler commit to inspect.
-- Read `observedReasons`, `inferredReasons`, and `reasonConfidence` literally in commit/ranked/flamegraph output.
-- Treat `node inspect --commit <commitId>` ids as profiler-local ids, not tree snapshot ids.
-- Prefer built-in `interact` commands over ad hoc Playwright helpers when `session doctor` reports support.
+```bash
+rdt page reload
+rdt profiler start --profile-id after
+rdt interact click --selector "#target"
+rdt profiler stop
+rdt profiler compare --left before.jsonl --right after --format compact
+```
 
-## Escalate to the Repo Skill
+- `avoidableRenderCount` counts renders whose inputs had no new value. Many avoidable renders with little `selfTime` may not be worth fixing.
+- `referenceOnlyProps` on a memoized component means `memo` is being defeated. Stabilize those props where the parent creates them.
+- Functions count as equal when their source text matches. Check whether a callback closes over changing values before you memoize it.
+- Report `renderedComponentCount.delta` as evidence. Treat durations as relative, because this is a development build.
 
-- Use `react-devtool-cli-repo` when the task requires source edits, `npm test`, `npm run build`, `test-app/`, packaging checks, or runtime semantics changes in this repository.
+## When a command fails
+
+Failures are JSON on stderr. Do what `hint` says before you try anything else.
+
+| Exit code | Meaning | What to do |
+| --- | --- | --- |
+| 1 | The command ran and failed | Read `code` and `hint` |
+| 2 | Wrong usage | Fix the command; `details` lists valid options |
+| 3 | Session problem | `rdt session list`, then reuse, close, or reopen |
+
+After a page reload or `snapshot-expired`, collect a new outline. Old node ids do not carry over.
+
+Read [references/cli-workflows.md](references/cli-workflows.md) for remote browsers, session options, every profiler view, and what the results do not prove.

@@ -1,6 +1,6 @@
 # Workflows
 
-This page is the fastest path from zero context to a useful `rdt` session.
+Three loops cover most work with `rdt`: understand a screen, find avoidable renders, and check a fix.
 
 ## Install
 
@@ -8,112 +8,100 @@ This page is the fastest path from zero context to a useful `rdt` session.
 npm install -g react-devtool-cli
 ```
 
-`rdt` resolves Playwright from the local project first, then falls back through `playwright-core`, `RDT_PLAYWRIGHT_PATH`, and global installs.
+`rdt` needs Node.js 22 or later and a development build of your app. If no browser is installed, `session open` fails with the exact command that installs the matching one.
 
-## Choose the right session mode
-
-| Command | Use when | Notes |
-| --- | --- | --- |
-| `rdt session open` | You want `rdt` to launch and own the browser locally | Recommended default path |
-| `rdt session connect` | You already have a Playwright `wsEndpoint` | Remote-friendly, keeps Playwright fidelity |
-| `rdt session attach` | You only have Chromium CDP access | Compatibility path, lower fidelity than Playwright protocol |
-
-## Quick start
+To give an agent the same commands as MCP tools:
 
 ```bash
-rdt session open --url http://localhost:3000 --browser chromium --engine auto --session demo
-rdt tree get --session demo
-rdt tree stats --session demo --top 5
-rdt node search App --session demo --snapshot <snapshotId> --structured
-rdt node inspect <nodeId> --session demo --snapshot <snapshotId>
+claude mcp add rdt -- npx -y react-devtool-cli mcp
 ```
 
-If you only remember one rule, remember this one: `tree get` starts the inspection cycle, and the returned `snapshotId` should follow later lookup commands.
-
-## Snapshot-aware inspection
-
-- `tree get` returns a `snapshotId`.
-- Node ids are only guaranteed to be meaningful inside that snapshot.
-- If you omit `--snapshot`, `rdt` falls back to the latest collected snapshot.
-- If a requested snapshot has been evicted from the in-memory cache, the command fails with `snapshot-expired`.
-
-Recommended flow:
+## Understand a screen
 
 ```bash
-rdt tree get --session demo
-rdt tree stats --session demo --top 5
-rdt node search App --session demo --snapshot <snapshotId> --structured
-rdt node highlight <nodeId> --session demo --snapshot <snapshotId>
-rdt source reveal <nodeId> --session demo --snapshot <snapshotId> --structured
+rdt session open --url http://localhost:3000
+rdt tree outline --format text
+rdt node search SearchBox --format compact
+rdt node inspect <nodeId> --snapshot <snapshotId> --format compact
+rdt session close
 ```
 
-- `tree stats` is the lightweight summary path when `tree get --format json` is too heavy.
-- `node search --structured` keeps the default array-returning behavior opt-in while adding `matchCount`, `returnedCount`, `truncated`, and `runtimeWarnings`.
-- `source reveal --structured` returns availability metadata instead of only raw `null`.
+1. `tree outline` shows components only and collapses repeated siblings. Expand a part of it with `--root <nodeId>`, `--depth`, or `--expand-siblings`.
+2. `node inspect` shows props, state, hooks, context, and owners. `definedIn` points into the component's own body, which is usually the file to edit. `source` is where its parent created it.
+3. Keep the `snapshotId` with the node ids you got from it.
 
-Recovery flow:
+If a command fails with `snapshot-expired`, or after a page reload, collect a new outline and look the node up again.
+
+`--session <name>` is optional while exactly one session is running. With several, name them and pass the option.
+
+## Act and wait
 
 ```bash
-rdt tree get --session demo
-# save the new snapshotId
-rdt node search App --session demo --snapshot <newSnapshotId>
+rdt interact click --role button --name "Open cart" --strict
+rdt interact wait --component CartDrawer
+rdt interact type --target-text "Coupon" --text SAVE10
+rdt interact press --key Enter
+rdt interact wait --component CartDrawer --state hidden
 ```
 
-## Run `doctor` before deeper investigation
+- An action confirms that input was sent. `interact wait` confirms that the app reacted.
+- Waiting for a component works even when it renders nothing visible.
+- When a wait times out, the error includes the latest page errors.
+
+`rdt page logs` returns console messages and uncaught exceptions. Pass `nextSince` from one call as `--since` to the next to see only new entries.
+
+## Find avoidable renders
 
 ```bash
-rdt doctor --session demo
-rdt session doctor --session demo
+rdt profiler start
+rdt interact type --target-text "Search" --text a
+rdt profiler stop
+rdt profiler report --format compact
 ```
 
-Use it to confirm:
+Read the report in this order:
 
-- React was detected
-- which engine was selected
-- whether built-in `interact` helpers are supported
-- whether profiler and source-reveal capabilities are trustworthy for the current runtime
+1. `findings` names the most likely mistakes first. A memoized component whose props are recreated on every render comes before components nobody tried to memoize.
+2. `components` lists what React really ran, with `reasons`, `changedProps`, and `selfTime`.
+3. `referenceOnlyProps` names props that got a new object or function with the same content.
 
-## Interact before profiling
+Then drill down only if you need to: `profiler commits`, `profiler commit <commitId> --limit 30`, `profiler ranked <commitId>`.
 
-Built-in interactions keep the investigation inside the same session instead of forcing separate helper scripts.
+## Check a fix
 
 ```bash
-rdt interact click --session demo --role button --nth 0 --delivery auto
-rdt interact type --session demo --target-text 'Filter inventory' --text hello
-rdt interact wait --session demo --ms 500
+rdt profiler export --output before.jsonl
+# edit the code
+rdt page reload
+rdt profiler start --profile-id after
+rdt interact type --target-text "Search" --text a
+rdt profiler stop
+rdt profiler compare --left before.jsonl --right after --format compact
 ```
 
-- `interact click --delivery auto` uses Playwright pointer input by default.
-- When the profiler is active, `auto` may fall back to DOM dispatch and reports the applied delivery in the response payload.
-- Use one targeting mode per click: `--selector`, `--text`, or `--role`.
-- `interact type` and targeted `interact press` accept `--selector`, `--target-text`, or `--role`.
-- `interact press --key <name>` without a target remains a page-level keyboard action and depends on the browser's current focus state.
-- Add `--nth` to choose one match from a broader result set, or `--strict` to require exactly one match.
-- For `interact type` and targeted `interact press`, `--strict` and `--nth` require an explicit target.
+`renderedComponentCount.delta` says whether fewer components rendered, and `renderCountDeltas` says which ones. Repeat exactly the same interaction, or the comparison means nothing.
 
-After interaction, verify the app settled by collecting a fresh tree or reading profiler output instead of assuming the UI state changed correctly.
+Profiles live in the page and disappear on reload, so export the first one before editing.
 
-## Profile a real update
+## Pick the right session mode
 
-```bash
-rdt profiler start --session demo
-rdt interact type --session demo --target-text 'Filter inventory' --text hello
-rdt profiler stop --session demo
-rdt profiler summary --session demo
-rdt profiler ranked <commitId> --session demo --limit 10
-rdt profiler export --session demo --compress
-```
+| Command | Use it when |
+| --- | --- |
+| `rdt session open --url <url>` | `rdt` should launch the browser. This is the default. |
+| `rdt session connect --ws-endpoint <ws> --url <url>` | A Playwright browser server runs elsewhere. `rdt` opens its own page there. |
+| `rdt session connect --ws-endpoint <ws> --target-url <text>` | Another process shared its browser with Playwright's `browser.bind()`. |
+| `rdt session attach --cdp-url <url> --target-url <text>` | Only Chromium's debugging port is available. |
 
-Read profiler output literally:
+The server and `rdt` must use the same Playwright minor version. If they differ, the error names both.
 
-- `commitCount` tells you how many commits were captured
-- `nodeCount` fields describe live tree size at commit time, not exact rerender counts
-- `primaryUpdateCommitId` and `recommendedCommitIds` are better drill-down targets than blindly reading the first commit
+## When something looks wrong
 
-## Close the loop cleanly
+| Symptom | Next step |
+| --- | --- |
+| `not-react-app` | `rdt page logs --level error` shows startup crashes. Slow apps may need `rdt interact wait --component <Name>` first. |
+| Names look like `t` or `Xe` | The page is a production build. Open the development server instead. |
+| `source` is `null` | Same cause. `rdt session doctor` explains it under `sourceCapability`. |
+| `session-unreachable` | The browser or daemon died. Run `rdt session close`, then open a new one. |
+| A name is taken | `rdt session list`, then reuse it or pass `--replace`. |
 
-```bash
-rdt session close --session demo
-```
-
-Treat sessions as explicit resources. Close them when the investigation is over so later runs start from a known state.
+Every failure is JSON on stderr with a `hint`. Exit codes are 1 for a failed command, 2 for wrong usage, and 3 for a session problem.

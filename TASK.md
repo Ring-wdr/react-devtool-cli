@@ -1,6 +1,6 @@
 # RDT Task Handoff
 
-This file is the source of truth for the next Codex session. Do not assume prior chat context. Start here.
+> **Historical.** This handoff describes the project as of early 2026 and is kept for context only. Several statements below no longer hold. For the current state, read [AGENTS.md](./AGENTS.md), [docs/architecture.md](./docs/architecture.md), and [docs/agentic-improvement-plan.md](./docs/agentic-improvement-plan.md).
 
 ## Goal
 

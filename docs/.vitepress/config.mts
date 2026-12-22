@@ -4,11 +4,11 @@ const repoUrl = "https://github.com/Ring-wdr/react-devtool-cli";
 
 export default defineConfig({
   title: "react-devtool-cli",
-  description: "Playwright-native CLI for inspecting live React apps without opening the DevTools UI.",
+  description: "CLI and MCP server that lets coding agents inspect and profile live React apps.",
   base: "/react-devtool-cli/",
   cleanUrls: true,
   lastUpdated: true,
-  srcExclude: ["devtools-concept-mapping.md", "public-repo-strategy.md"],
+  srcExclude: ["agentic-improvement-plan.md", "devtools-concept-mapping.md", "public-repo-strategy.md"],
   themeConfig: {
     nav: [
       { text: "Home", link: "/" },

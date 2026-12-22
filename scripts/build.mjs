@@ -11,8 +11,12 @@ const distBinDir = path.join(distDir, "bin");
 await fs.rm(distDir, { recursive: true, force: true });
 await fs.mkdir(distBinDir, { recursive: true });
 
-const sharedOptions = {
+// The MCP SDK is only loaded by `rdt mcp`, so it stays in its own chunk and every other command starts fast.
+await build({
+  entryPoints: ["cli.js", "server.js"].map((file) => path.join(rootDir, "src", file)),
+  outdir: distDir,
   bundle: true,
+  splitting: true,
   format: "esm",
   platform: "node",
   target: "node22",
@@ -20,33 +24,18 @@ const sharedOptions = {
   minify: true,
   legalComments: "none",
   external: ["playwright", "playwright-core"],
-};
-
-await build({
-  ...sharedOptions,
-  entryPoints: [path.join(rootDir, "src", "cli.js")],
-  outfile: path.join(distDir, "cli.js"),
+  chunkNames: "chunk-[hash]",
 });
 
-await build({
-  ...sharedOptions,
-  entryPoints: [path.join(rootDir, "src", "server.js")],
-  outfile: path.join(distDir, "server.js"),
-});
-
+const binPath = path.join(distBinDir, "rdt.js");
 await fs.writeFile(
-  path.join(distBinDir, "rdt.js"),
+  binPath,
   `#!/usr/bin/env node
 
-import { runCli } from "../cli.js";
+import { main } from "../cli.js";
 
-runCli(process.argv.slice(2)).catch((error) => {
-  const message = error?.stack ?? error?.message ?? String(error);
-  process.stderr.write(\`\${message}\\n\`);
-  process.exitCode = error?.exitCode ?? 1;
-});
+await main(process.argv.slice(2));
 `,
   "utf8",
 );
-
-await fs.chmod(path.join(distBinDir, "rdt.js"), 0o755);
+await fs.chmod(binPath, 0o755);

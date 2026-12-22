@@ -37,7 +37,8 @@
     "docs:dev": "vitepress dev docs",
     "docs:preview": "vitepress preview docs --port 4173",
     "prepack": "npm run build",
-    "test": "node test/run-tests.js",
+    "test": "node --test \"test/unit/*.test.js\" \"test/runtime/*.test.js\"",
+    "test:e2e": "node --test \"test/e2e/*.test.js\"",
     "test:integration": "node scripts/run-integration-harness.mjs",
     "test:integration:verbose": "node scripts/run-integration-harness.mjs --verbose"
   },
@@ -45,12 +46,23 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
-    "playwright": "1.58.2"
+    "playwright": "1.66.1"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/server": "^2.6.0",
     "esbuild": "^0.28.2",
-    "react-debug-tools": "^0.1.0",
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-18": "npm:react@^18.3.1",
     "react-devtools-core": "^7.0.1",
+    "react-dom": "^19.3.1",
+    "react-dom-18": "npm:react-dom@^18.3.1",
     "vitepress": "^2.0.0-alpha.17"
+  },
+  "overrides": {
+    "react-dom-18": {
+      "react": "$react"
+    }
   }
 }

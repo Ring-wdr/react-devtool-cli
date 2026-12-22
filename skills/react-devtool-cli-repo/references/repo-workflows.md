@@ -1,132 +1,66 @@
 # Repo Workflows
 
-## Repo Root Signals
+## Test suites
 
-- `package.json` has `"name": "react-devtool-cli"`.
-- `bin/rdt.js` exists at the repo root.
-- `test-app/` exists for browser-backed validation.
+| Command | Covers | Needs a browser |
+| --- | --- | --- |
+| `npm test` | `test/unit`: parsing, formats, errors, sessions, source maps, files, documented commands. `test/runtime`: the runtime script against real React 18 and 19 in jsdom | No |
+| `npm run test:e2e` | `test/e2e`: the CLI, daemon, transports, and MCP server with Chromium | Yes |
+| `npm run test:integration` | `scripts/run-integration-harness.mjs`: the CLI against `test-app/` on a real Vite dev server | Yes |
 
-## Default Command Rules
+Put a new test in the first suite that can catch the bug. Logic in the runtime script belongs in `test/runtime`, because those tests run in milliseconds.
 
-- Run repository commands from the repo root.
-- Prefer `node bin/rdt.js ...` over a globally installed `rdt`.
-- Use `npm test` as the default regression check.
-- Use `npm run test:integration` for the minimal browser-backed harness.
-- Use `npm run build` before packaging checks.
+- The runtime and e2e suites share the app in `test/fixtures/app.jsx`. Add a small component there when you need a new case.
+- Tests that read source line numbers find them by searching the fixture's text, so editing it is safe.
+- Each e2e file has its own `RDT_HOME`. Files run in parallel; tests inside a file run in order.
 
-## Browser Validation Target
+If Playwright's Chromium is not installed, point the browser suites at another one:
 
-- Use `test-app/` as the default local validation target.
-- Start it with:
+```bash
+RDT_EXECUTABLE_PATH=/path/to/chromium npm run test:e2e
+```
+
+To test the built package instead of the source:
+
+```bash
+npm run build
+```
+
+```bash
+RDT_TEST_BIN=dist/bin/rdt.js npm run test:e2e
+```
+
+## Add a command
+
+1. Add an entry to `COMMANDS` in `src/commands.js`. Parsing, help, `rdt commands`, and validation follow from it.
+2. Set `readOnly` if it does not change the page or files, or `additive` if it cannot discard or overwrite anything. MCP clients treat every other command as potentially destructive. Set `mcp` only if an agent needs it in a normal loop, because every tool costs context in each request.
+3. Handle the action in `src/session-server.js`, and in the runtime script if it reads React.
+4. Test it, then document it in the README and in `skills/react-devtool-cli`. `test/unit/docs.test.js` checks that documented commands parse.
+
+## Try it by hand
 
 ```bash
 cd test-app
 npm run dev -- --host 127.0.0.1 --port 4310
 ```
 
-- Open a local inspection session from the repo root with:
-
 ```bash
-node bin/rdt.js session open --url http://127.0.0.1:4310 --session app --timeout 10000
+node bin/rdt.js session open --url http://127.0.0.1:4310 --session app
+node bin/rdt.js tree outline --format text
+node bin/rdt.js profiler start
+node bin/rdt.js interact type --target-text "Filter inventory" --text a
+node bin/rdt.js profiler stop
+node bin/rdt.js profiler report --format compact
+node bin/rdt.js session close
 ```
 
-- Advanced session open options:
-  - `--browser chromium|firefox|webkit` — defaults to chromium
-  - `--engine auto|custom|devtools` — defaults to auto
-  - `--channel <name>` — browser channel variant
-  - `--device <name>` — device emulation profile
-  - `--storage-state <path>` — saved browser state
-  - `--user-data-dir <path>` — persistent browser data directory
-  - `--headless=false` — launch with visible browser window
+`test-app` contains an intentional bottleneck: typing in the filter re-renders every `ResultRow`.
 
-- Use `session attach` only when an external Chromium with CDP is already running.
-
-## Session Management
-
-- Check session state with `session status`:
+## Package checks
 
 ```bash
-node bin/rdt.js session status --session app
-```
-
-- Close a session when done:
-
-```bash
-node bin/rdt.js session close --session app
-```
-
-Close attempts graceful shutdown first, then force-kills the process tree as fallback.
-
-## Validation Lanes
-
-### Snapshot-aware inspection
-
-- Start with `tree get`.
-- Persist the returned `snapshotId`.
-- Pass `--snapshot <id>` to `node search`, `node inspect`, `node highlight`, and `source reveal`.
-- If `snapshot-expired` appears, collect a fresh tree and rerun lookup commands before trusting node ids.
-
-### Interactive node selection
-
-- Use `node pick` to let the user click a component in the browser:
-
-```bash
-node bin/rdt.js node pick --session app [--timeout-ms 30000]
-```
-
-Default timeout is 30 seconds. Returns the picked node details.
-
-### Interaction
-
-- Prefer built-in `interact click`, `interact type`, `interact press`, and `interact wait`.
-- `interact click` can target by `--selector`, `--text`, or `--role`.
-- Use `--nth` for broader match sets, or `--strict` when exactly one match is expected.
-- Run `session doctor` first to confirm `supportsBuiltInInteract`.
-- All interact commands accept optional `--timeout-ms <ms>` for element location timeout.
-
-### Minimal integration harness
-
-- Run the repo-owned browser harness with:
-
-```bash
-npm run test:integration
-```
-
-- The harness intentionally avoids port `3000`.
-- It currently validates:
-  - `session open --format json` stdout integrity
-  - `tree stats` plus structured search output
-  - structured source reveal availability reporting
-  - click targeting and delivery behavior
-
-### Profiler
-
-- Treat profiler output as commit-oriented analysis, not full DevTools frontend state.
-- Use `profiler start [--profile-id <id>]`, `profiler stop`, `profiler summary`, `profiler commits`, `profiler commit`, `profiler ranked`, `profiler flamegraph`, and `profiler compare` for drill-down.
-- Use `node inspect --commit <commitId>` only with profiler-local node ids from that commit.
-- `flamegraph` does not support `--format yaml`.
-
-### Profiler export
-
-- Export recorded profiler events to NDJSON:
-
-```bash
-node bin/rdt.js profiler export --session app [--output file.jsonl] [--compress]
-```
-
-- `--compress` produces gzip-compressed `.jsonl.gz`.
-- `--output` sets the file path; defaults to `<session>-<profileId>.jsonl` in the current directory.
-- `export` does not support `--format yaml`.
-- Exported files can be used as `--left` or `--right` inputs to `profiler compare`.
-
-## Publish Checks
-
-- Build with `npm run build`.
-- Verify the package payload with:
-
-```bash
+npm run build
 npm pack --dry-run
-npm publish --dry-run
 ```
 
-- Expect publish artifacts to contain `dist/` and required metadata, not repo-only docs, `test-app/`, or handoff artifacts.
+The package must contain only `dist/`, `README.md`, `LICENSE`, and `package.json`. Playwright is the only runtime dependency. The MCP SDK is bundled into its own chunk, which loads only for `rdt mcp`.

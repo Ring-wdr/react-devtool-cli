@@ -1,5 +1,53 @@
 import util from "node:util";
 
+import { UsageError } from "./errors.js";
+
+export const OUTPUT_FORMATS = ["json", "compact", "text", "yaml", "pretty"];
+
+// Engine bookkeeping and standing caveats repeat on every payload. They matter once, not in every answer.
+const BOILERPLATE_KEYS = new Set([
+  "availableEngines",
+  "devtoolsCapabilities",
+  "engine",
+  "engineFallback",
+  "enginePreference",
+  "engineReasons",
+  "identityStableAcrossCommits",
+  "inspectionSource",
+  "limitations",
+  "measurementSource",
+  "observationLevel",
+  "recommendedEngine",
+  "safeConclusions",
+  "selectedEngine",
+  "snapshotModel",
+  "snapshotScoped",
+  "unsafeConclusions",
+]);
+
+export function stripBoilerplate(value) {
+  if (Array.isArray(value)) {
+    return value.map(stripBoilerplate);
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key, item]) => !BOILERPLATE_KEYS.has(key) && !(key === "runtimeWarnings" && item?.length === 0)),
+  );
+}
+
+export function formatText(value) {
+  if (typeof value?.outline !== "string") {
+    throw new UsageError("--format text is only available for `rdt tree outline`.", { code: "unsupported-format" });
+  }
+
+  const header = `# ${value.snapshotId}: ${value.componentCount} components, ${value.nodeCount} nodes`;
+  const warnings = (value.runtimeWarnings ?? []).map((warning) => `# ${warning}`);
+  return `${[header, ...warnings, value.outline].join("\n")}\n`;
+}
+
 function escapeYamlString(value) {
   return JSON.stringify(value);
 }
@@ -63,6 +111,10 @@ export function formatOutput(value, format = "json") {
   switch (format) {
     case "json":
       return `${JSON.stringify(value, null, 2)}\n`;
+    case "compact":
+      return `${JSON.stringify(stripBoilerplate(value))}\n`;
+    case "text":
+      return formatText(value);
     case "pretty":
       return `${util.inspect(value, {
         colors: false,
@@ -73,6 +125,6 @@ export function formatOutput(value, format = "json") {
     case "yaml":
       return `${toYaml(value)}\n`;
     default:
-      throw new Error(`Unsupported format: ${format}`);
+      throw new UsageError(`Unsupported format: ${format}`, { code: "unsupported-format" });
   }
 }

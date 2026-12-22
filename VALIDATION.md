@@ -1,5 +1,7 @@
 # End-to-End Validation: RDT Agent Snapshot Workflow
 
+> **Historical.** This is the record of one manual run in March 2026. The same workflow is now checked automatically by `npm run test:e2e` and `npm run test:integration`.
+
 **Date:** 2026-03-16
 **Commit:** `a368b941e40ab1ed4887724a1d6b176615169638`
 **Node:** v24.14.0

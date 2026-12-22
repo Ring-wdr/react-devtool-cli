@@ -4,34 +4,12 @@
 
 - `rdt` is a custom Playwright-native CLI runtime.
 - `react-devtools-core` is a naming and concept reference, not a runtime dependency.
-- `react-debug-tools` is a weak implementation reference in the current repo state.
 
 ## Engine Selection
 
-`rdt` supports multiple inspection engines, selected per-session via `--engine`:
+`custom` and `devtools` currently run the same collection and profiling code. They differ in the metadata they report, and they keep separate snapshot caches. `auto` selects `devtools` when React registered with the global hook and at least one root exists, and `custom` otherwise.
 
-| Engine | Behavior |
-|---|---|
-| `auto` (default) | Resolves the best available engine at runtime; prefers custom, falls back to devtools |
-| `custom` | Uses `rdt`'s own snapshot-diff inspection engine for tree collection and reason attribution |
-| `devtools` | Uses the DevTools-aligned hook-based engine that mirrors `react-devtools-core` conventions |
-
-Engine selection affects:
-- **Tree collection**: Each engine maintains its own snapshot store; snapshots from one engine are not interchangeable with another.
-- **Reason attribution**: The custom engine uses snapshot-diff inference; the devtools engine relies on hook-reported change data.
-- **Profiler capabilities**: The devtools engine may report different `measurementMode` and `measuresComponentDuration` values.
-- **Available metadata fields**: Fields like `engineFallback`, `engineReasons`, and `availableEngines` appear in `session doctor` and `session status` output.
-
-### Engine fields in doctor/status output
-
-| Field | Meaning |
-|---|---|
-| `enginePreference` | The engine requested via `--engine` |
-| `selectedEngine` | The engine actually in use after resolution |
-| `availableEngines` | Engines that the runtime supports for this page |
-| `recommendedEngine` | The engine the runtime considers optimal |
-| `engineFallback` | `true` if the selected engine differs from the preference (auto resolved to a specific engine, or a forced engine was unavailable) |
-| `engineReasons` | Human-readable explanation of why the engine was selected |
+Do not claim that one engine measures more than the other. If the engines are ever merged or really split, change this section, `docs/architecture.md`, and the `--engine` option together.
 
 ## Concept Mapping
 
@@ -41,7 +19,7 @@ Engine selection affects:
 | `__REACT_DEVTOOLS_GLOBAL_HOOK__` shim | DevTools global hook | Used for renderer and root discovery without adopting the frontend protocol. |
 | `collectTree()` snapshot | Inspected tree payload | `rdt` serializes a CLI-friendly tree snapshot. Engine-specific. |
 | `snapshotId` | No direct public equivalent | CLI-specific stability layer for follow-up commands. |
-| Snapshot-local node id | Inspector element identity | Only valid within the collected snapshot and its engine. |
+| Node id | Inspector element identity | Follows one mounted instance. Look it up in the snapshot it came from. |
 | `node inspect` payload | Inspected element details | Snapshot-time serialized element details. |
 | `node pick` | Element picker | Interactive browser-based component selection. |
 | Profiler summary/export | Profiler commit data | Commit-oriented summaries and NDJSON export. |
@@ -55,14 +33,14 @@ Engine selection affects:
 - Read `observationLevel`, `limitations`, and `runtimeWarnings` literally.
 - Treat `ownerStack` as a lightweight owner chain, not a full frame model.
 - Treat `hooks` and `context` as simplified serialized views.
-- Expect `source` to be `null` in many builds when `_debugSource` is unavailable.
-- Treat rerender reasons as snapshot-diff inference, not changed-fiber truth.
-- Check `selectedEngine` and `engineFallback` before making claims about what the profiler or inspector can observe.
+- `source` is where an element was created, and `definedIn` is inside the component's body. React 19 locations come from `_debugStack` through source maps, older ones from `_debugSource`. Production builds have neither.
+- Which components rendered is observed from React's `PerformedWork` flag. The reasons are derived by comparing a fiber with its previous version, and `parent-render` is assigned by elimination.
 
 ## Snapshot Rules
 
-- Persist `snapshotId` from `tree get`.
-- Reuse node ids only with the same snapshot.
+- Persist the `snapshotId` that came with a node id, and pass both.
+- Snapshot contents are frozen at collection. The last 5 are kept.
+- Snapshot ids are opaque. They are unique across engines and page loads.
 - If a requested snapshot expires, recollect the tree before further node lookup.
 - Snapshots are engine-specific: a snapshot collected under the custom engine cannot be used with the devtools engine, and vice versa.
 
@@ -73,5 +51,8 @@ Engine selection affects:
 - `profiler start` accepts `--profile-id` to assign a custom identifier.
 - `profiler compare` works with in-memory profile ids or exported `.jsonl` / `.jsonl.gz` files.
 - `profiler export` writes NDJSON with optional gzip compression (`--compress`).
-- `node inspect --commit <commitId>` expects profiler-local node ids, not ids from `tree get`.
+- `node inspect --commit <commitId>` reads the node as it was in that commit.
+- React leaves old durations on fibers it skipped, and also times fibers it only visited. Both are reported as 0.
+- A render is avoidable when props, state, hooks, and context had no new value. Functions are compared by source text, which can hide a changed closure.
+- A recording keeps at most 200 commits and reports how many it dropped.
 - Exported NDJSON includes engine metadata (`engine`, `enginePreference`, `selectedEngine`, `measurementSource`) in the summary record.

@@ -4,7 +4,7 @@ layout: home
 hero:
   name: react-devtool-cli
   text: Inspect live React apps without opening DevTools UI
-  tagline: A Playwright-native CLI for tree snapshots, node inspection, deterministic interaction, and commit-oriented profiler analysis.
+  tagline: A CLI and MCP server that lets coding agents read React's component tree, explain renders, and check their own fixes.
   actions:
     - theme: brand
       text: Start with Workflows
@@ -15,11 +15,11 @@ hero:
 
 features:
   - title: Snapshot-aware tree inspection
-    details: Collect a tree once, keep the returned snapshot context, and inspect nodes deterministically instead of chasing unstable live ids.
+    details: Start from a component outline small enough for a model's context, then inspect props, state, hooks, and source locations.
   - title: Playwright-managed sessions
     details: Open local browser sessions directly, connect to Playwright endpoints remotely, or attach to Chromium over CDP when compatibility matters more than fidelity.
-  - title: Commit-oriented profiler analysis
-    details: Move from suspicion to evidence with doctor checks, built-in interaction helpers, profiler capture, and exportable NDJSON traces.
+  - title: Profiles that explain renders
+    details: See which components React ran, why, and which renders were avoidable. Compare a profile from before a change with one from after it.
 ---
 
 ## Why this project exists
@@ -31,24 +31,25 @@ Unlike browser extensions or frontend-only DevTools flows, `rdt` owns the browse
 ## What you can do with it
 
 - Open a browser session against a live app with `session open`, `session connect`, or `session attach`
-- Capture snapshot-scoped trees with `tree get`
+- Read the component tree with `tree outline`, or every node with `tree get`
 - Search, inspect, highlight, and source-map React nodes with explicit snapshot context
 - Run built-in interactions before profiling, instead of stitching together ad hoc browser scripts
-- Record and export commit-oriented profiler data for later comparison
+- Record a profile, read it with `profiler report`, and verify a fix with `profiler compare`
+- Serve the same commands to MCP clients with `rdt mcp`
 
 ## Recommended first run
 
 ```bash
 npm install -g react-devtool-cli
-rdt session open --url http://localhost:3000 --session demo
-rdt tree get --session demo
-rdt node search App --session demo --snapshot <snapshotId>
+rdt session open --url http://localhost:3000
+rdt tree outline --format text
+rdt node inspect <nodeId> --snapshot <snapshotId>
 ```
 
 That sequence captures the core model of the tool:
 
 1. Open a browser session that `rdt` manages.
-2. Collect a tree and persist the returned `snapshotId`.
+2. Collect an outline and keep the returned `snapshotId`.
 3. Reuse that snapshot for follow-up inspection so node lookups stay deterministic.
 
 ## What makes it different
@@ -56,9 +57,9 @@ That sequence captures the core model of the tool:
 | Area | `react-devtool-cli` bias |
 | --- | --- |
 | Runtime host | Playwright-managed browser session |
-| Primary interface | Structured CLI output for agents and engineers |
+| Primary interface | Structured CLI output and MCP tools for agents and engineers |
 | Tree stability model | Snapshot-scoped node ids |
-| Profiler output | Commit-oriented summaries and NDJSON export |
+| Profiler output | Per-component render counts and reasons, with NDJSON export |
 | Trust boundary | Explicit `observationLevel`, `limitations`, and `runtimeWarnings` fields |
 
 ## Where to go next

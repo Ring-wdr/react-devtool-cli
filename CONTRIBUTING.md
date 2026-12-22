@@ -42,6 +42,14 @@ npm run build
 npm test
 ```
 
+`npm test` needs no browser. If you change the session daemon, transports, or the MCP server, also run the browser suites:
+
+```bash
+npx playwright install chromium
+npm run test:e2e
+npm run test:integration
+```
+
 ## What To Expect
 
 - Small bug fixes and documentation improvements are the easiest to review.

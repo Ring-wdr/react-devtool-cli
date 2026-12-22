@@ -409,7 +409,7 @@ async function main() {
     const appNodeId = searchPayload.items[0]?.id;
     ensure(appNodeId, "node-search-structured did not produce a node id");
 
-    const rawSourceResult = await runRdt([
+    const rawSourcePayload = parseJsonResult("source-reveal-raw", await runRdt([
       "source",
       "reveal",
       appNodeId,
@@ -419,9 +419,8 @@ async function main() {
       statsPayload.snapshotId,
       "--format",
       "json",
-    ]);
-    ensureCommandOk("source-reveal-raw", rawSourceResult);
-    ensure(rawSourceResult.stdout.trim() === "null", `source-reveal-raw expected null stdout but received:\n${rawSourceResult.stdout}`);
+    ]));
+    ensure(rawSourcePayload.fileName === "src/main.jsx", `source-reveal-raw did not map App to src/main.jsx: ${JSON.stringify(rawSourcePayload)}`);
 
     const structuredSourcePayload = parseJsonResult(
       "source-reveal-structured",
@@ -438,8 +437,9 @@ async function main() {
         "json",
       ]),
     );
-    ensure(structuredSourcePayload.status === "unavailable", "source-reveal-structured did not report unavailable status");
-    ensure(structuredSourcePayload.available === false, "source-reveal-structured did not report available=false");
+    ensure(structuredSourcePayload.status === "available", "source-reveal-structured did not report available status");
+    ensure(structuredSourcePayload.available === true, "source-reveal-structured did not report available=true");
+    ensure(structuredSourcePayload.definedIn?.fileName === "src/App.jsx", "source-reveal-structured did not locate the App component body");
     ensure(typeof structuredSourcePayload.mode === "string", "source-reveal-structured did not return mode");
     ensure(typeof structuredSourcePayload.reason === "string", "source-reveal-structured did not return reason");
     logScenarioOk("structured-source-reveal");

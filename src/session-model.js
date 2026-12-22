@@ -43,18 +43,6 @@ export function normalizeEngine(value) {
   return engine;
 }
 
-export function resolveTimeoutMs(options = {}) {
-  if (typeof options.timeout === "number") {
-    return options.timeout;
-  }
-
-  if (typeof options.timeoutMs === "number") {
-    return options.timeoutMs;
-  }
-
-  return undefined;
-}
-
 export function buildSessionCapabilities({ transport, persistent }) {
   return {
     supportsReconnect: transport === "connect" || transport === "attach",

@@ -13,9 +13,8 @@ export function runtimeBootstrap() {
   const ENGINE_CUSTOM = "custom";
   const ENGINE_DEVTOOLS = "devtools";
   const NO_REACT_WARNING = "No React fiber roots were detected on the current page";
-  const NO_SOURCE_WARNING = "_debugSource unavailable for this node in the current build";
-  const DOCTOR_SOURCE_WARNING = "_debugSource is unavailable for the inspected node in the current build";
-  const SNAPSHOT_DIFF_LIMITATION = "changed nodes and rerender reasons are inferred from commit snapshot diffs";
+  const NO_SOURCE_WARNING = "No source location is available for this node in the current build";
+  const REASON_LIMITATION = "render participation is read from React's own work flags; rerender reasons are derived by comparing each fiber with its previous version";
   const RANKING_FALLBACK_LIMITATION = "duration metrics were unavailable; ranking falls back to changed subtree breadth";
   const FLAMEGRAPH_FALLBACK_LIMITATION = "duration metrics were unavailable; flamegraph timings fall back to null values";
   const COMMIT_RANKING_WARNING = "Duration metrics were unavailable for this commit; ranking uses changed subtree breadth";
@@ -23,12 +22,23 @@ export function runtimeBootstrap() {
   const COMMIT_FLAMEGRAPH_WARNING = "Duration metrics were unavailable for this commit; flamegraph emphasizes changed subtree structure";
   const COMMIT_LIST_WARNING = "Duration metrics were unavailable for this commit; ranked views use structural fallbacks";
   const PROFILER_FOLLOWUP_WARNING = "Profiler data is commit-oriented only; use inspect/tree snapshots for follow-up analysis";
-  const PROFILER_SOURCE_WARNING = "Profiler records component duration metrics when the current React runtime exposes them, but changed-fiber attribution is still inferred from commit snapshots";
-  const PROFILER_STRUCTURAL_WARNING = "Profiler is commit-oriented only; it does not track changed fibers or component durations";
+  const PROFILER_STRUCTURAL_WARNING = "The current React build does not expose render durations; the profiler still reports which components rendered and why";
   const INITIAL_MOUNT_WARNING = "Initial mount commits can dominate the first recorded commit after profiler start";
+
+  const MAX_PROFILER_COMMITS = 200;
+
+  // Every page load gets its own id so snapshot ids from a previous load can never resolve to new nodes.
+  const loadId = Date.now().toString(36).slice(-6);
+
+  const RENDERING_TAGS = new Set([0, 1, 2, 9, 11, 14, 15]);
+  const COMPONENT_TAGS = new Set([0, 1, 2, 11, 15]);
+  const OUTLINE_TAGS = new Set([0, 1, 2, 9, 10, 11, 13, 15, 31]);
+  const HOST_TAGS = new Set([5, 26, 27]);
+  const FUNCTION_TAGS = new Set([0, 2, 11, 15]);
 
   const state = {
     nextNodeId: 1,
+    nextSnapshotId: 1,
     nextRootId: 1,
     fiberIds: new WeakMap(),
     roots: new Map(),
@@ -36,13 +46,11 @@ export function runtimeBootstrap() {
     snapshotIndex: new Map(),
     snapshotStores: {
       [ENGINE_CUSTOM]: {
-        nextSnapshotId: 1,
         latestSnapshotId: null,
         maxSnapshots: 5,
         snapshots: new Map(),
       },
       [ENGINE_DEVTOOLS]: {
-        nextSnapshotId: 1,
         latestSnapshotId: null,
         maxSnapshots: 5,
         snapshots: new Map(),
@@ -57,6 +65,10 @@ export function runtimeBootstrap() {
       stoppedAt: null,
       events: [],
       nextCommitId: 1,
+      knownNodeIds: new Set(),
+      sourceHandles: new Map(),
+      droppedCommitCount: 0,
+      captureError: null,
       profileIndex: new Map(),
       profilesByEngine: {
         [ENGINE_CUSTOM]: new Map(),
@@ -69,17 +81,17 @@ export function runtimeBootstrap() {
 
   const commonLimitations = {
     snapshot: [
-      "snapshot ids are snapshot-scoped only",
-      "node identity is not stable across React commits",
+      "node ids identify a mounted component instance; a remount or page reload assigns new ids",
+      "snapshot contents are frozen at collection time and do not follow later updates",
     ],
     inspect: [
       "hooks are simplified serialized state derived from memoizedState",
       "ownerStack is a lightweight owner chain, not a full component stack",
-      "source depends on _debugSource and may legitimately be unavailable",
+      "source is where the element was created and definedIn is the first JSX element inside the component; both need a development build",
     ],
     profiler: [
       "nodeCount is live tree size at commit, not changed fiber count",
-      "commit data does not prove which components rerendered",
+      "parent-render is assigned by elimination when a component rendered without its own prop, state, hook, or context change",
     ],
   };
 
@@ -171,25 +183,29 @@ export function runtimeBootstrap() {
 
   function getSourceCapability(details) {
     const rendererVersions = getRendererVersions();
-    const highestRendererMajor = getHighestRendererMajor(rendererVersions);
-    if (details?.source) {
+    const location = details?.source || details?.definedIn || null;
+    if (location) {
+      const legacy = location.origin === "debug-source";
       return {
         status: "ok",
-        mode: "legacy-debug-source",
+        mode: legacy ? "legacy-debug-source" : "debug-stack",
         available: true,
         rendererVersions,
-        reason: "_debugSource is available for the inspected node",
+        reason: legacy
+          ? "_debugSource is available for the inspected node"
+          : "React recorded an owner stack for the inspected node",
       };
     }
 
+    const highestRendererMajor = getHighestRendererMajor(rendererVersions);
     const react19OrNewer = highestRendererMajor != null && highestRendererMajor >= 19;
     return {
       status: "partial",
-      mode: react19OrNewer ? "react19-removed-or-build-stripped" : "build-stripped-or-unavailable",
+      mode: react19OrNewer ? "react19-stack-unavailable" : "build-stripped-or-unavailable",
       available: false,
       rendererVersions,
       reason: react19OrNewer
-        ? "React 19+ commonly omits _debugSource; source reveal is treated as an optional capability only"
+        ? "React did not record an owner stack for this node; production builds and root nodes have none"
         : "_debugSource is unavailable in the current build or runtime",
     };
   }
@@ -300,14 +316,28 @@ export function runtimeBootstrap() {
     16: "LazyComponent",
     19: "SuspenseListComponent",
     22: "OffscreenComponent",
+    23: "LegacyHiddenComponent",
+    24: "CacheComponent",
+    25: "TracingMarkerComponent",
+    26: "HostHoistable",
+    27: "HostSingleton",
+    30: "ViewTransitionComponent",
+    31: "ActivityComponent",
   };
 
+  // React keeps two fibers per mounted instance and swaps them on every update.
+  // Sharing one id across the pair keeps node ids stable for the lifetime of the instance.
   function getFiberId(fiber) {
-    if (!state.fiberIds.has(fiber)) {
-      state.fiberIds.set(fiber, "n" + state.nextNodeId++);
+    let id = state.fiberIds.get(fiber);
+    if (!id && fiber.alternate) {
+      id = state.fiberIds.get(fiber.alternate);
+    }
+    if (!id) {
+      id = "n" + state.nextNodeId++;
     }
 
-    return state.fiberIds.get(fiber);
+    state.fiberIds.set(fiber, id);
+    return id;
   }
 
   function getRootState(root) {
@@ -354,13 +384,26 @@ export function runtimeBootstrap() {
     }
   }
 
-  function safeSerialize(value, depth = 0, seen) {
-    if (depth > 3) {
-      return "[MaxDepth]";
+  function describeElementType(type) {
+    if (typeof type === "string") {
+      return type;
+    }
+    return getTypeName(type) || "Anonymous";
+  }
+
+  function safeSerialize(value, depth = 0, ancestors) {
+    if (value == null || typeof value === "boolean") {
+      return value;
     }
 
-    if (value == null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-      return value;
+    if (typeof value === "string") {
+      return value.length > 2000
+        ? value.slice(0, 2000) + "[+" + (value.length - 2000) + " more characters]"
+        : value;
+    }
+
+    if (typeof value === "number") {
+      return Number.isFinite(value) ? value : String(value);
     }
 
     if (typeof value === "bigint") {
@@ -368,98 +411,123 @@ export function runtimeBootstrap() {
     }
 
     if (typeof value === "function") {
-      return "[Function]";
+      return value.name ? "[Function: " + value.name + "]" : "[Function]";
     }
 
     if (typeof value === "symbol") {
       return value.toString();
     }
 
-    const refs = seen || new WeakSet();
-    if (typeof value === "object") {
-      if (refs.has(value)) {
-        return "[Circular]";
-      }
-      refs.add(value);
+    if (value.$$typeof && "props" in value) {
+      return "[ReactElement <" + describeElementType(value.type) + ">]";
     }
 
-    if (Array.isArray(value)) {
-      return value.slice(0, 20).map((item) => safeSerialize(item, depth + 1, refs));
+    if (typeof Node !== "undefined" && value instanceof Node) {
+      return "[" + (value.nodeType === 1 ? "Element <" + value.nodeName.toLowerCase() + ">" : "Node " + value.nodeName) + "]";
     }
 
-    const output = {};
-    for (const key of Object.keys(value).slice(0, 30)) {
-      try {
-        output[key] = safeSerialize(value[key], depth + 1, refs);
-      } catch (error) {
-        output[key] = "[Unreadable]";
-      }
+    if (value instanceof Date) {
+      return Number.isNaN(value.getTime()) ? "[Invalid Date]" : value.toISOString();
     }
-    return output;
+
+    if (value instanceof RegExp || value instanceof Error) {
+      return String(value);
+    }
+
+    if (typeof value.then === "function") {
+      return "[Promise]";
+    }
+
+    if (depth > 3) {
+      return "[MaxDepth]";
+    }
+
+    // Only ancestors count as circular; the same object referenced twice side by side is legitimate data.
+    const path = ancestors || [];
+    if (path.includes(value)) {
+      return "[Circular]";
+    }
+    path.push(value);
+
+    try {
+      if (value instanceof Map || value instanceof Set) {
+        const isMap = value instanceof Map;
+        return {
+          $type: isMap ? "Map" : "Set",
+          size: value.size,
+          entries: Array.from(value).slice(0, 20).map((entry) => safeSerialize(entry, depth + 1, path)),
+        };
+      }
+
+      if (Array.isArray(value)) {
+        const items = value.slice(0, 20).map((item) => safeSerialize(item, depth + 1, path));
+        if (value.length > 20) {
+          items.push("[+" + (value.length - 20) + " more items]");
+        }
+        return items;
+      }
+
+      const output = {};
+      const keys = Object.keys(value);
+      for (const key of keys.slice(0, 30)) {
+        try {
+          output[key] = safeSerialize(value[key], depth + 1, path);
+        } catch {
+          output[key] = "[Unreadable]";
+        }
+      }
+      if (keys.length > 30) {
+        output["[truncated]"] = "+" + (keys.length - 30) + " more keys";
+      }
+      return output;
+    } finally {
+      path.pop();
+    }
   }
 
-  function stableStringify(value) {
-    if (value == null || typeof value !== "object") {
-      return JSON.stringify(value);
+  // Bounded structural comparison. It answers "is this provably the same value?", so every doubt returns false.
+  function isStructurallyEqual(left, right, depth = 0, budget = { remaining: 20000 }) {
+    if (Object.is(left, right)) {
+      return true;
     }
 
-    if (Array.isArray(value)) {
-      return "[" + value.map((item) => stableStringify(item)).join(",") + "]";
+    budget.remaining -= 1;
+    if (budget.remaining < 0 || depth > 8 || typeof left !== typeof right || left == null || right == null) {
+      return false;
     }
 
-    const keys = Object.keys(value).sort();
-    return "{" + keys.map((key) => JSON.stringify(key) + ":" + stableStringify(value[key])).join(",") + "}";
-  }
-
-  function getTopLevelDiffKeys(previous, next) {
-    const prev = previous && typeof previous === "object" && !Array.isArray(previous) ? previous : {};
-    const curr = next && typeof next === "object" && !Array.isArray(next) ? next : {};
-    const keys = new Set(Object.keys(prev).concat(Object.keys(curr)));
-    const changed = [];
-
-    for (const key of keys) {
-      if (stableStringify(prev[key]) !== stableStringify(curr[key])) {
-        changed.push(key);
-      }
+    if (typeof left === "function") {
+      return left.toString() === right.toString();
     }
 
-    return changed;
-  }
-
-  function getChangedHookIndexes(previous, next) {
-    const prev = Array.isArray(previous) ? previous : [];
-    const curr = Array.isArray(next) ? next : [];
-    const length = Math.max(prev.length, curr.length);
-    const changed = [];
-
-    for (let index = 0; index < length; index += 1) {
-      if (stableStringify(prev[index] || null) !== stableStringify(curr[index] || null)) {
-        changed.push(index);
-      }
+    if (typeof left !== "object" || Object.getPrototypeOf(left) !== Object.getPrototypeOf(right)) {
+      return false;
     }
 
-    return changed;
-  }
-
-  function getChangedContextNames(previous, next) {
-    const prev = Array.isArray(previous) ? previous : [];
-    const curr = Array.isArray(next) ? next : [];
-    const changed = [];
-    const length = Math.max(prev.length, curr.length);
-
-    for (let index = 0; index < length; index += 1) {
-      const prevEntry = prev[index] || null;
-      const currEntry = curr[index] || null;
-      if (stableStringify(prevEntry) !== stableStringify(currEntry)) {
-        changed.push(
-          currEntry?.displayName ||
-          prevEntry?.displayName ||
-          "Context",
-        );
-      }
+    if (left.$$typeof) {
+      return left.$$typeof === right.$$typeof
+        && left.type === right.type
+        && left.key === right.key
+        && isStructurallyEqual(left.props, right.props, depth + 1, budget);
     }
 
-    return changed;
+    if (Array.isArray(left)) {
+      return left.length === right.length
+        && left.every((item, index) => isStructurallyEqual(item, right[index], depth + 1, budget));
+    }
+
+    if (left instanceof Date) {
+      return left.getTime() === right.getTime();
+    }
+
+    const prototype = Object.getPrototypeOf(left);
+    if (prototype !== null && Object.getPrototypeOf(prototype) !== null) {
+      return false;
+    }
+
+    const leftKeys = Object.keys(left);
+    return leftKeys.length === Object.keys(right).length
+      && leftKeys.every((key) => key in right && isStructurallyEqual(left[key], right[key], depth + 1, budget));
   }
 
   function getCommitEvents() {
@@ -476,7 +544,7 @@ export function runtimeBootstrap() {
       ...engineMeta,
       snapshotId: null,
       snapshotScoped: true,
-      identityStableAcrossCommits: false,
+      identityStableAcrossCommits: true,
       observationLevel: OBSERVED,
       limitations: getSnapshotLimitations(),
       runtimeWarnings,
@@ -504,16 +572,44 @@ export function runtimeBootstrap() {
     );
   }
 
+  function getNoProfileError() {
+    return createRuntimeError("profiler-no-data", "No profile has been recorded since the page was loaded.", null);
+  }
+
   function getCommitObservation(measurementMode, warning, extraLimitations) {
     return {
       observationLevel: measurementMode === ACTUAL_DURATION ? OBSERVED : INFERRED,
       limitations: getProfilerLimitations(measurementMode).concat(
         measurementMode === ACTUAL_DURATION
-          ? [SNAPSHOT_DIFF_LIMITATION]
+          ? [REASON_LIMITATION]
           : extraLimitations,
       ),
       runtimeWarnings: measurementMode === ACTUAL_DURATION ? [] : [warning],
     };
+  }
+
+  function getTypeName(type) {
+    if (!type) {
+      return null;
+    }
+
+    if (typeof type === "function") {
+      return type.displayName || type.name || null;
+    }
+
+    if (typeof type === "object") {
+      if (typeof type.displayName === "string" && type.displayName) {
+        return type.displayName;
+      }
+      if (type.render) {
+        return getTypeName(type.render);
+      }
+      if (type.type) {
+        return getTypeName(type.type);
+      }
+    }
+
+    return null;
   }
 
   function getDisplayName(fiber) {
@@ -521,12 +617,69 @@ export function runtimeBootstrap() {
       return null;
     }
 
-    const type = fiber.elementType || fiber.type;
-    if (typeof type === "string") {
-      return type;
+    if (typeof fiber.type === "string") {
+      return fiber.type;
     }
 
-    return type?.displayName || type?.name || fiber._debugInfo?.name || tagNames[fiber.tag] || "Anonymous";
+    const fallback = fiber._debugInfo?.name || tagNames[fiber.tag] || "Anonymous";
+
+    if (fiber.tag === 9 || fiber.tag === 10) {
+      const context = fiber.type?._context || fiber.type;
+      return (context?.displayName || "Context") + (fiber.tag === 10 ? ".Provider" : ".Consumer");
+    }
+
+    if (fiber.tag === 14) {
+      const explicitName = fiber.elementType?.displayName;
+      return explicitName || "Memo(" + (getTypeName(fiber.type) || "Anonymous") + ")";
+    }
+
+    // elementType keeps the memo/lazy wrapper, type is what React actually renders.
+    return getTypeName(fiber.elementType) || getTypeName(fiber.type) || fallback;
+  }
+
+  function parseStackFrame(line) {
+    const match = line.match(/^\s*at (?:async )?(?:(.+?) \()?(.+?):(\d+):(\d+)\)?\s*$/)
+      || line.match(/^(.*?)@(.+?):(\d+):(\d+)\s*$/);
+    if (!match) {
+      return null;
+    }
+
+    return {
+      functionName: match[1] || null,
+      fileName: match[2],
+      lineNumber: Number(match[3]),
+      columnNumber: Number(match[4]),
+    };
+  }
+
+  function isLibraryFrame(frame) {
+    return /\/node_modules\/|\/\.vite\/deps\//.test(frame.fileName);
+  }
+
+  // React 19 replaced _debugSource with an Error captured where the element was created.
+  function getStackLocation(debugStack) {
+    const stack = typeof debugStack === "string" ? debugStack : debugStack?.stack;
+    if (!stack) {
+      return null;
+    }
+
+    const lines = String(stack).split("\n");
+    const topIndex = lines.findIndex((line) => line.includes("react-stack-top-frame"));
+    const frames = [];
+    for (const line of lines.slice(topIndex + 1)) {
+      if (/react[-_]stack[-_]bottom[-_]frame/.test(line)) {
+        break;
+      }
+      const frame = parseStackFrame(line);
+      if (frame) {
+        frames.push(frame);
+      }
+    }
+
+    // The first frame is the JSX runtime itself.
+    const callers = frames.slice(1).filter((frame) => !/UnknownOwner|fakeJSXCallSite/.test(frame.functionName || ""));
+    const frame = callers.find((candidate) => !isLibraryFrame(candidate)) || callers[0] || null;
+    return frame ? { ...frame, origin: "debug-stack", inLibrary: isLibraryFrame(frame) } : null;
   }
 
   function getFiberSource(fiber) {
@@ -539,7 +692,20 @@ export function runtimeBootstrap() {
       fileName: source.fileName || null,
       lineNumber: source.lineNumber || null,
       columnNumber: source.columnNumber || null,
+      origin: "debug-source",
     };
+  }
+
+  // Stacks are kept unparsed at collection time because formatting thousands of them is slow.
+  function getSourceHandle(fiber) {
+    return getFiberSource(fiber) || fiber?._debugStack || null;
+  }
+
+  function resolveSourceHandle(handle) {
+    if (!handle) {
+      return null;
+    }
+    return handle.origin === "debug-source" ? handle : getStackLocation(handle);
   }
 
   function getOwnerStack(fiber) {
@@ -547,33 +713,88 @@ export function runtimeBootstrap() {
     let current = fiber?._debugOwner || fiber?.return || null;
 
     while (current && stack.length < 25) {
-      stack.push({
-        id: getFiberId(current),
-        displayName: getDisplayName(current),
-      });
-      current = current._debugOwner || current.return || null;
+      if (typeof current.tag === "number") {
+        stack.push({
+          id: getFiberId(current),
+          displayName: getDisplayName(current),
+        });
+        current = current._debugOwner || current.return || null;
+      } else {
+        // Server components show up as plain descriptors instead of fibers.
+        stack.push({
+          id: null,
+          displayName: current.name || "Anonymous",
+          environment: current.env || null,
+        });
+        current = current.owner || null;
+      }
     }
 
     return stack;
   }
 
-  function getHooks(fiber) {
-    const hooks = [];
-    let cursor = fiber?.memoizedState || null;
-    let index = 0;
+  function isEffectState(value) {
+    return Boolean(value) && typeof value === "object" && "create" in value && "deps" in value && typeof value.tag === "number";
+  }
 
-    while (cursor && index < 50) {
-      hooks.push({
-        index,
-        memoizedState: safeSerialize(cursor.memoizedState),
-        baseState: safeSerialize(cursor.baseState),
-        hasQueue: Boolean(cursor.queue),
-      });
-      cursor = cursor.next;
-      index += 1;
+  function getHookNodes(fiber) {
+    const nodes = [];
+    if (!fiber || !FUNCTION_TAGS.has(fiber.tag)) {
+      return nodes;
     }
 
-    return hooks;
+    let cursor = fiber.memoizedState || null;
+    while (cursor && typeof cursor === "object" && "next" in cursor && nodes.length < 50) {
+      nodes.push(cursor);
+      cursor = cursor.next;
+    }
+    return nodes;
+  }
+
+  // React records hook names in development; some hooks occupy no slot and some occupy several.
+  function getHookNames(fiber, hookCount) {
+    const slotCounts = {
+      use: 0,
+      useContext: 0,
+      useDebugValue: 0,
+      useHostTransitionStatus: 0,
+      useTransition: 2,
+      useSyncExternalStore: 2,
+      useActionState: 3,
+      useFormState: 3,
+    };
+    const names = [];
+    for (const name of fiber._debugHookTypes || []) {
+      const slots = slotCounts[name] ?? 1;
+      for (let index = 0; index < slots; index += 1) {
+        names.push(name);
+      }
+    }
+    return names.length === hookCount ? names : [];
+  }
+
+  function getHooks(fiber) {
+    const nodes = getHookNodes(fiber);
+    const names = getHookNames(fiber, nodes.length);
+    return nodes.map((hook, index) => {
+      if (isEffectState(hook.memoizedState)) {
+        return {
+          index,
+          name: names[index] || null,
+          kind: "effect",
+          deps: safeSerialize(hook.memoizedState.deps),
+          hasQueue: false,
+        };
+      }
+
+      return {
+        index,
+        name: names[index] || null,
+        memoizedState: safeSerialize(hook.memoizedState),
+        baseState: safeSerialize(hook.baseState),
+        hasQueue: Boolean(hook.queue),
+      };
+    });
   }
 
   function getContextDependencies(fiber) {
@@ -617,7 +838,7 @@ export function runtimeBootstrap() {
         continue;
       }
 
-      if (current.tag === 5 && current.stateNode instanceof Element) {
+      if (HOST_TAGS.has(current.tag) && current.stateNode instanceof Element) {
         return current;
       }
 
@@ -634,7 +855,7 @@ export function runtimeBootstrap() {
   }
 
   function getDomInfo(fiber) {
-    const hostFiber = fiber?.tag === 5 ? fiber : findHostDescendant(fiber);
+    const hostFiber = HOST_TAGS.has(fiber?.tag) ? fiber : findHostDescendant(fiber);
     const node = hostFiber?.stateNode;
 
     if (!(node instanceof Element)) {
@@ -645,7 +866,7 @@ export function runtimeBootstrap() {
     return {
       tagName: node.tagName.toLowerCase(),
       id: node.id || null,
-      className: node.className || null,
+      className: node.getAttribute("class") || null,
       textPreview: node.textContent ? node.textContent.slice(0, 120) : null,
       rect: {
         x: rect.x,
@@ -672,23 +893,23 @@ export function runtimeBootstrap() {
     };
   }
 
-  function buildNodeDetails(fiber, node, preferredEngine) {
-    const engineMeta = buildEngineMetadata(preferredEngine);
+  function buildNodeDetails(fiber, node, engineMeta) {
     return {
       ...engineMeta,
       snapshotId: null,
       snapshotScoped: true,
-      identityStableAcrossCommits: false,
+      identityStableAcrossCommits: true,
       observationLevel: OBSERVED,
       limitations: commonLimitations.snapshot.concat(commonLimitations.inspect),
-      runtimeWarnings: node.source ? [] : [NO_SOURCE_WARNING],
+      runtimeWarnings: [],
       id: node.id,
       displayName: node.displayName,
       tag: node.tag,
       tagName: node.tagName,
       key: node.key,
       props: safeSerialize(fiber.memoizedProps),
-      state: safeSerialize(fiber.memoizedState),
+      // Function components keep hooks in memoizedState, which `hooks` already reports.
+      state: fiber.tag === 1 ? safeSerialize(fiber.memoizedState) : null,
       hooks: getHooks(fiber),
       context: getContextDependencies(fiber),
       ownerStack: getOwnerStack(fiber),
@@ -697,35 +918,44 @@ export function runtimeBootstrap() {
     };
   }
 
-  function traverseFiberTree(fiber, parentId, depth, rootId, output, nodeDetails, nodeMetrics, nodeMeta, parentAnalyzerKey, preferredEngine, engineLabel) {
+  function traverseFiberTree(fiber, parentId, depth, rootId, output, engineMeta, reuse) {
     let current = fiber;
-    let siblingIndex = 0;
 
     while (current) {
-      const node = buildNodeRecord(current, parentId, depth, rootId);
-      const analyzerKey = [
-        engineLabel,
-        rootId,
-        parentAnalyzerKey || "root",
-        node.displayName || "Anonymous",
-        node.key || "",
-        node.tagName,
-        siblingIndex,
-      ].join("|");
-      output.push(node);
-      nodeDetails.set(node.id, buildNodeDetails(current, node, preferredEngine));
-      nodeMetrics.set(node.id, getDurationMetrics(current));
-      nodeMeta.set(node.id, {
-        analyzerKey,
-        parentAnalyzerKey: parentAnalyzerKey || null,
-      });
+      const id = getFiberId(current);
+      const untouched = reuse && !reuse.work.has(id) ? reuse.previous.nodeDetailsById[id] : null;
+      const node = untouched
+        ? { ...reuse.previousNodes.get(id), parentId, depth }
+        : buildNodeRecord(current, parentId, depth, rootId);
+      output.nodes.push(node);
+      output.nodeDetails.set(id, untouched || buildNodeDetails(current, node, engineMeta));
+
+      const metrics = getDurationMetrics(current);
+      if (reuse && !reuse.work.has(id) && metrics.actualDuration != null) {
+        // React leaves the previous duration on fibers it skipped, which would look like fresh work.
+        metrics.actualDuration = 0;
+        metrics.totalTime = 0;
+        metrics.selfTime = 0;
+      }
+      output.nodeMetrics.set(id, metrics);
+
+      const sourceHandle = getSourceHandle(current);
+      if (sourceHandle) {
+        output.sourceHandles.set(id, sourceHandle);
+        const owner = current._debugOwner;
+        if (owner && typeof owner.tag === "number") {
+          const ownerId = getFiberId(owner);
+          if (!output.definitionHandles.has(ownerId)) {
+            output.definitionHandles.set(ownerId, sourceHandle);
+          }
+        }
+      }
 
       if (current.child) {
-        traverseFiberTree(current.child, node.id, depth + 1, rootId, output, nodeDetails, nodeMetrics, nodeMeta, analyzerKey, preferredEngine, engineLabel);
+        traverseFiberTree(current.child, id, depth + 1, rootId, output, engineMeta, reuse);
       }
 
       current = current.sibling;
-      siblingIndex += 1;
     }
   }
 
@@ -759,58 +989,82 @@ export function runtimeBootstrap() {
     }
   }
 
-  function collectFiberTree(preferredEngine, engineLabel) {
+  function getLiveRoots() {
+    return Array.from(state.roots.values()).filter((entry) => entry.root?.current?.child);
+  }
+
+  function collectLiveTree(preferredEngine, reuse) {
+    const output = {
+      nodes: [],
+      nodeDetails: new Map(),
+      nodeMetrics: new Map(),
+      sourceHandles: new Map(),
+      definitionHandles: new Map(),
+    };
+    const engineMeta = buildEngineMetadata(preferredEngine);
     const roots = [];
-    const nodes = [];
-    const nodeDetails = new Map();
-    const nodeMetrics = new Map();
-    const nodeMeta = new Map();
 
-    for (const entry of state.roots.values()) {
-      const root = entry.root;
-      const current = root?.current;
-      if (!current || !current.child) {
-        continue;
-      }
-
+    for (const entry of getLiveRoots()) {
+      const firstFiber = entry.root.current.child;
       roots.push({
         id: entry.rootId,
         rendererId: entry.rendererId,
-        nodeId: getFiberId(current.child),
+        nodeId: getFiberId(firstFiber),
       });
-
-      traverseFiberTree(current.child, null, 0, entry.rootId, nodes, nodeDetails, nodeMetrics, nodeMeta, null, preferredEngine, engineLabel);
+      traverseFiberTree(firstFiber, null, 0, entry.rootId, output, engineMeta, reuse);
     }
 
-    finalizeNodeMetrics(nodes, nodeMetrics);
+    finalizeNodeMetrics(output.nodes, output.nodeMetrics);
 
     return {
       generatedAt: new Date().toISOString(),
       reactDetected: roots.length > 0,
       roots,
-      nodes,
       selectedNodeId: null,
-      nodeDetails,
-      nodeMetrics,
-      nodeMeta,
+      ...output,
     };
   }
 
-  function collectCustomLiveTree(preferredEngine) {
-    return collectFiberTree(preferredEngine, ENGINE_CUSTOM);
-  }
-
-  function collectDevtoolsLiveTree(preferredEngine) {
-    return collectFiberTree(preferredEngine, ENGINE_DEVTOOLS);
-  }
-
-  function collectLiveTree(preferredEngine) {
-    const selectedEngine = getSelectedEngine(preferredEngine);
-    if (selectedEngine === ENGINE_DEVTOOLS) {
-      return collectDevtoolsLiveTree(preferredEngine);
+  function visitLiveFibers(visitor) {
+    for (const entry of getLiveRoots()) {
+      const stack = [entry.root.current.child];
+      while (stack.length) {
+        const fiber = stack.pop();
+        if (visitor(fiber) === false) {
+          return;
+        }
+        if (fiber.sibling) {
+          stack.push(fiber.sibling);
+        }
+        if (fiber.child) {
+          stack.push(fiber.child);
+        }
+      }
     }
+  }
 
-    return collectCustomLiveTree(preferredEngine);
+  // Status checks run around every command, so they count fibers without serializing them.
+  function describeTree() {
+    let nodeCount = 0;
+    visitLiveFibers(() => {
+      nodeCount += 1;
+    });
+    const roots = getLiveRoots().map((entry) => ({
+      id: entry.rootId,
+      rendererId: entry.rendererId,
+      nodeId: getFiberId(entry.root.current.child),
+    }));
+    return { reactDetected: roots.length > 0, roots, nodeCount };
+  }
+
+  function countComponents(name) {
+    let count = 0;
+    visitLiveFibers((fiber) => {
+      if (COMPONENT_TAGS.has(fiber.tag) && getDisplayName(fiber) === name) {
+        count += 1;
+      }
+    });
+    return count;
   }
 
   function serializeSnapshot(snapshot, preferredEngine) {
@@ -819,7 +1073,7 @@ export function runtimeBootstrap() {
       ...engineMeta,
       snapshotId: snapshot.snapshotId,
       snapshotScoped: true,
-      identityStableAcrossCommits: false,
+      identityStableAcrossCommits: true,
       observationLevel: OBSERVED,
       limitations: getSnapshotLimitations(),
       runtimeWarnings: [],
@@ -920,7 +1174,7 @@ export function runtimeBootstrap() {
       devtoolsCapabilities: observedTree.devtoolsCapabilities,
       snapshotId: observedTree.snapshotId || null,
       snapshotScoped: true,
-      identityStableAcrossCommits: false,
+      identityStableAcrossCommits: true,
       observationLevel: OBSERVED,
       limitations: getSnapshotLimitations(),
       runtimeWarnings: observedTree.runtimeWarnings || [],
@@ -937,7 +1191,7 @@ export function runtimeBootstrap() {
   function cacheSnapshot(tree, preferredEngine) {
     const selectedEngine = getSelectedEngine(preferredEngine);
     const store = getSnapshotStore(selectedEngine);
-    const snapshotId = "snapshot-" + store.nextSnapshotId++;
+    const snapshotId = "snapshot-" + loadId + "-" + state.nextSnapshotId++;
     const snapshot = {
       snapshotId,
       generatedAt: tree.generatedAt,
@@ -945,27 +1199,10 @@ export function runtimeBootstrap() {
       roots: tree.roots,
       nodes: tree.nodes,
       selectedNodeId: tree.selectedNodeId,
-      nodeDetails: new Map(
-        Array.from(tree.nodeDetails.entries(), ([nodeId, details]) => [
-          nodeId,
-          {
-            ...details,
-            snapshotId,
-          },
-        ]),
-      ),
-      nodeMetrics: new Map(Array.from(tree.nodeMetrics.entries(), ([nodeId, metrics]) => [
-        nodeId,
-        {
-          ...metrics,
-        },
-      ])),
-      nodeMeta: new Map(Array.from(tree.nodeMeta.entries(), ([nodeId, meta]) => [
-        nodeId,
-        {
-          ...meta,
-        },
-      ])),
+      nodeDetails: tree.nodeDetails,
+      nodeMetrics: tree.nodeMetrics,
+      sourceHandles: tree.sourceHandles,
+      definitionHandles: tree.definitionHandles,
       enginePreference: normalizeEnginePreference(preferredEngine),
       selectedEngine,
       engineMeta: buildResolvedEngineMetadata(preferredEngine, selectedEngine),
@@ -988,19 +1225,17 @@ export function runtimeBootstrap() {
     return serializeSnapshot(snapshot, preferredEngine);
   }
 
-  function peekTree(preferredEngine) {
-    const liveTree = collectLiveTree(preferredEngine);
-    return getObservedTree(liveTree.reactDetected ? [] : [NO_REACT_WARNING], liveTree, preferredEngine);
-  }
-
   function resolveSnapshot(snapshotId, createIfMissing = true, preferredEngine) {
     if (snapshotId) {
       const indexedEngine = state.snapshotIndex.get(snapshotId);
       const indexedStore = indexedEngine ? getSnapshotStore(indexedEngine) : null;
+      const pageReloaded = !snapshotId.startsWith("snapshot-" + loadId + "-");
       return indexedStore?.snapshots.get(snapshotId) || createRuntimeError(
         "snapshot-expired",
-        "Snapshot \"" + snapshotId + "\" is no longer available. Run rdt tree get --session <name> again to collect a fresh snapshot.",
-        { snapshotId },
+        "Snapshot \"" + snapshotId + "\" is no longer available because "
+          + (pageReloaded ? "it was not collected during the current page load" : "newer snapshots replaced it")
+          + ". Collect a fresh snapshot and look the node up again.",
+        { snapshotId, reason: pageReloaded ? "different-page-load" : "evicted" },
       );
     }
 
@@ -1028,28 +1263,44 @@ export function runtimeBootstrap() {
     return state.profiler.events.find((event) => event.eventType === COMMIT && event.commitId === commitId) || null;
   }
 
+  function getNodeNotFoundError(nodeId, context) {
+    return createRuntimeError(
+      "node-not-found",
+      `Node "${nodeId}" does not exist in ${context.commitId ? `commit "${context.commitId}"` : `snapshot "${context.snapshotId}"`}.`,
+      { nodeId, ...context },
+    );
+  }
+
+  function attachLocations(details, nodeId, sourceHandles, definitionHandles) {
+    const source = resolveSourceHandle(sourceHandles?.get(nodeId));
+    const definedIn = resolveSourceHandle(definitionHandles?.get(nodeId));
+    return {
+      ...details,
+      runtimeWarnings: source || definedIn ? details.runtimeWarnings : details.runtimeWarnings.concat(NO_SOURCE_WARNING),
+      source,
+      definedIn,
+    };
+  }
+
   function inspectNode(nodeId, snapshotId, commitId, preferredEngine) {
     if (commitId) {
       const commit = getProfilerCommit(commitId);
       if (!commit) {
-        return createRuntimeError(
-          "commit-not-found",
-          "Commit \"" + commitId + "\" is not available in the current profiler buffer.",
-          { commitId },
-        );
+        return getCommitNotFoundError(commitId);
       }
 
       const details = commit.nodeDetailsById[nodeId];
       if (!details) {
-        return null;
+        return getNodeNotFoundError(nodeId, { commitId });
       }
 
+      const handles = state.profiler.sourceHandles.get(commitId);
       return {
         ...(commit.engineMeta || buildResolvedEngineMetadata(
           preferredEngine || commit.enginePreference,
           commit.selectedEngine || commit.engine,
         )),
-        ...details,
+        ...attachLocations(details, nodeId, handles?.sourceHandles, handles?.definitionHandles),
         commitId,
         profiler: commit.nodeAnalysisById[nodeId] || null,
         metrics: commit.nodeMetricsById[nodeId] || null,
@@ -1061,12 +1312,143 @@ export function runtimeBootstrap() {
       return snapshot;
     }
 
-    const details = snapshot?.nodeDetails.get(nodeId);
-    if (!snapshot || !details) {
-      return null;
+    if (!snapshot) {
+      return createRuntimeError("not-react-app", NO_REACT_WARNING, null);
     }
 
-    return details;
+    const details = snapshot.nodeDetails.get(nodeId);
+    if (!details) {
+      return getNodeNotFoundError(nodeId, { snapshotId: snapshot.snapshotId });
+    }
+
+    return {
+      ...attachLocations(details, nodeId, snapshot.sourceHandles, snapshot.definitionHandles),
+      snapshotId: snapshot.snapshotId,
+    };
+  }
+
+  function treeOutline(options) {
+    const { snapshotId, rootNodeId, preferredEngine, includeHost, expandSiblings } = options || {};
+    const maxDepth = options?.depth == null ? Number.POSITIVE_INFINITY : options.depth;
+    const maxNodes = options?.maxNodes == null ? 200 : options.maxNodes;
+
+    let snapshot;
+    if (snapshotId) {
+      snapshot = resolveSnapshot(snapshotId, false, preferredEngine);
+      if (snapshot.__rdtError) {
+        return snapshot;
+      }
+    } else {
+      const collected = collectTree(preferredEngine);
+      if (!collected.snapshotId) {
+        return createRuntimeError("not-react-app", NO_REACT_WARNING, null);
+      }
+      snapshot = resolveSnapshot(collected.snapshotId, false, preferredEngine);
+    }
+
+    const isVisible = (node) => OUTLINE_TAGS.has(node.tag) || (includeHost && HOST_TAGS.has(node.tag));
+    const childrenById = new Map();
+    const topLevel = [];
+    const visibleAncestor = new Map();
+    let componentCount = 0;
+    let rootDepthNode = null;
+
+    // Nodes are stored parent-first, so a single pass can attach each one to its closest visible ancestor.
+    for (const node of snapshot.nodes) {
+      const parentAnchor = node.parentId ? visibleAncestor.get(node.parentId) || null : null;
+      if (COMPONENT_TAGS.has(node.tag)) {
+        componentCount += 1;
+      }
+      if (node.id === rootNodeId) {
+        rootDepthNode = node;
+      }
+      if (!isVisible(node) && node.id !== rootNodeId) {
+        visibleAncestor.set(node.id, parentAnchor);
+        continue;
+      }
+
+      visibleAncestor.set(node.id, node.id);
+      if (parentAnchor) {
+        if (!childrenById.has(parentAnchor)) {
+          childrenById.set(parentAnchor, []);
+        }
+        childrenById.get(parentAnchor).push(node);
+      } else {
+        topLevel.push(node);
+      }
+    }
+
+    if (rootNodeId && !rootDepthNode) {
+      return getNodeNotFoundError(rootNodeId, { snapshotId: snapshot.snapshotId });
+    }
+
+    const lines = [];
+    let truncated = false;
+    let collapsedCount = 0;
+
+    function countNested(node) {
+      return (childrenById.get(node.id) || []).reduce((sum, child) => sum + 1 + countNested(child), 0);
+    }
+
+    function writeSiblings(siblings, depth) {
+      const indent = "  ".repeat(depth);
+      let index = 0;
+      while (index < siblings.length) {
+        if (lines.length >= maxNodes) {
+          truncated = true;
+          return;
+        }
+
+        const node = siblings[index];
+        let runEnd = index + 1;
+        while (runEnd < siblings.length && siblings[runEnd].displayName === node.displayName) {
+          runEnd += 1;
+        }
+
+        const children = childrenById.get(node.id) || [];
+        const hidden = depth + 1 > maxDepth ? countNested(node) : 0;
+        lines.push(
+          indent + node.displayName
+            + (node.key == null ? "" : " key=" + JSON.stringify(node.key))
+            + " [" + node.id + "]"
+            + (hidden ? " (+" + hidden + " nested)" : ""),
+        );
+        if (!hidden) {
+          writeSiblings(children, depth + 1);
+        }
+
+        const repeats = runEnd - index - 1;
+        if (!expandSiblings && repeats >= 3) {
+          lines.push(indent + "... " + repeats + " more " + node.displayName);
+          collapsedCount += repeats;
+          index = runEnd;
+        } else {
+          index += 1;
+        }
+      }
+    }
+
+    writeSiblings(rootDepthNode ? [rootDepthNode] : topLevel, 0);
+
+    const runtimeWarnings = [];
+    if (truncated) {
+      runtimeWarnings.push("The outline stopped at " + maxNodes + " lines. Narrow it with --root <nodeId> or --depth <n>, or raise --max-nodes.");
+    }
+
+    return {
+      ...snapshot.engineMeta,
+      snapshotId: snapshot.snapshotId,
+      observationLevel: OBSERVED,
+      limitations: getSnapshotLimitations(),
+      runtimeWarnings,
+      generatedAt: snapshot.generatedAt,
+      rootNodeId: rootNodeId || null,
+      nodeCount: snapshot.nodes.length,
+      componentCount,
+      collapsedCount,
+      truncated,
+      outline: lines.join("\n"),
+    };
   }
 
   function searchNodes(query, snapshotId, preferredEngine, structured, limit) {
@@ -1141,37 +1523,26 @@ export function runtimeBootstrap() {
       return details;
     }
 
-    if (!details) {
-      return createRuntimeError(
-        "node-not-found",
-        `Node "${nodeId}" is not available in the current snapshot or commit context.`,
-        {
-          nodeId,
-          snapshotId: snapshotId || null,
-          commitId: commitId || null,
-        },
-      );
-    }
-
     if (!structured) {
       return details.source;
     }
 
     const sourceCapability = getSourceCapability(details);
     return {
-      status: details.source ? "available" : "unavailable",
-      available: Boolean(details.source),
+      status: sourceCapability.available ? "available" : "unavailable",
+      available: sourceCapability.available,
       mode: sourceCapability.mode,
       reason: sourceCapability.reason,
       rendererVersions: sourceCapability.rendererVersions,
       snapshotId: details.snapshotId || snapshotId || null,
       nodeId,
       source: details.source || null,
+      definedIn: details.definedIn || null,
     };
   }
 
   function ensureOverlay() {
-    if (state.overlay && document.body.contains(state.overlay)) {
+    if (state.overlay?.isConnected) {
       return state.overlay;
     }
 
@@ -1195,8 +1566,8 @@ export function runtimeBootstrap() {
       return details;
     }
 
-    if (!details?.dom?.rect) {
-      return null;
+    if (!details.dom?.rect) {
+      return createRuntimeError("node-without-dom", `Node "${nodeId}" does not render a DOM element to highlight.`, { nodeId });
     }
 
     const overlay = ensureOverlay();
@@ -1270,10 +1641,19 @@ export function runtimeBootstrap() {
     const measurementModes = [...new Set(commitEvents.map((event) => event.measurementMode || STRUCTURAL_ONLY))];
     const commitRecommendations = getProfileCommitRecommendations(commitEvents);
 
-    const measurementMode = measurementModes.length === 1 ? measurementModes[0] : MIXED;
+    const measurementMode = measurementModes.length > 1 ? MIXED : measurementModes[0] || STRUCTURAL_ONLY;
     const measuresComponentDuration = hasDurationMetrics(measurementMode);
     const engineMeta = buildResolvedEngineMetadata(state.profiler.enginePreference, state.profiler.selectedEngine);
     const runtimeWarnings = state.profiler.active ? [] : [PROFILER_FOLLOWUP_WARNING];
+    if (state.profiler.droppedCommitCount) {
+      runtimeWarnings.push(
+        "Recording stopped after " + MAX_PROFILER_COMMITS + " commits; "
+          + state.profiler.droppedCommitCount + " later commits were not captured. Profile a shorter interaction.",
+      );
+    }
+    if (state.profiler.captureError) {
+      runtimeWarnings.push("At least one commit could not be captured: " + state.profiler.captureError);
+    }
     if (commitRecommendations.commitClassifications.some((entry) => entry.isLikelyInitialMount)) {
       runtimeWarnings.push(INITIAL_MOUNT_WARNING);
     }
@@ -1294,19 +1674,20 @@ export function runtimeBootstrap() {
       roots: [...new Set(commitEvents.map((event) => event.rootId))],
       measurementMode,
       measuresComponentDuration,
-      tracksChangedFibers: false,
+      tracksChangedFibers: true,
+      droppedCommitCount: state.profiler.droppedCommitCount,
+      renderedComponentCount: commitEvents.reduce((sum, event) => sum + event.renderedComponentCount, 0),
       nodeCountMeaning: "live-tree-size-at-commit",
       primaryUpdateCommitId: commitRecommendations.primaryUpdateCommitId,
       recommendedCommitIds: commitRecommendations.recommendedCommitIds,
       safeConclusions: [
         "a commit occurred",
         "live tree size at commit was captured",
-        "commit frequency changed during the profiling window",
+        "components listed as rendered ran during that commit",
       ],
       unsafeConclusions: [
-        "all matching nodes rerendered",
-        "a specific component took N ms",
-        "a prop was unnecessary without source confirmation",
+        "durations match production; development builds and profiling add overhead",
+        "a prop is unnecessary without source confirmation",
       ],
     };
   }
@@ -1350,18 +1731,19 @@ export function runtimeBootstrap() {
   }
 
   function doctor(preferredEngine) {
-    const tree = peekTree(preferredEngine);
-    const liveTree = tree.reactDetected ? collectLiveTree(preferredEngine) : null;
     const engineMeta = buildEngineMetadata(preferredEngine);
-    const liveMeasurementMode = liveTree && Array.from(liveTree.nodeMetrics.values()).some((metrics) => typeof metrics.actualDuration === "number")
-      ? ACTUAL_DURATION
-      : STRUCTURAL_ONLY;
+    const tree = describeTree();
+    const measuresComponentDuration = engineMeta.devtoolsCapabilities.durationMetricsAvailable;
+    const limitations = commonLimitations.snapshot.concat(
+      commonLimitations.inspect,
+      getProfilerLimitations(measuresComponentDuration ? ACTUAL_DURATION : STRUCTURAL_ONLY),
+    );
     const checks = {
       reactRuntime: {
         status: tree.reactDetected ? "ok" : "failed",
         reactDetected: tree.reactDetected,
         rootCount: tree.roots.length,
-        nodeCount: tree.nodes.length,
+        nodeCount: tree.nodeCount,
       },
       snapshotCollection: {
         status: "failed",
@@ -1372,9 +1754,9 @@ export function runtimeBootstrap() {
         nodeId: null,
       },
       profiler: {
-        status: "partial",
-        measuresComponentDuration: hasDurationMetrics(liveMeasurementMode),
-        tracksChangedFibers: false,
+        status: measuresComponentDuration ? "ok" : "partial",
+        measuresComponentDuration,
+        tracksChangedFibers: true,
       },
       interact: {
         status: document.body ? "ok" : "failed",
@@ -1385,134 +1767,259 @@ export function runtimeBootstrap() {
         available: false,
       },
     };
-    const runtimeWarnings = [];
 
     if (!tree.reactDetected) {
-      runtimeWarnings.push(NO_REACT_WARNING);
       return {
         ...engineMeta,
         status: "failed",
         observationLevel: OBSERVED,
-        limitations: commonLimitations.snapshot.concat(commonLimitations.inspect, getProfilerLimitations(liveMeasurementMode)),
-        runtimeWarnings,
+        limitations,
+        runtimeWarnings: [NO_REACT_WARNING],
         checks,
       };
     }
 
-    const snapshot = collectTree();
+    const runtimeWarnings = [];
+    const snapshot = collectTree(preferredEngine);
     checks.snapshotCollection = {
       status: snapshot.snapshotId ? "ok" : "failed",
       snapshotId: snapshot.snapshotId || null,
     };
 
-    const firstNode = snapshot.nodes[0] || null;
-    let sourceCapability = {
-      status: "failed",
-      mode: "unverified",
-      available: false,
-      rendererVersions: getRendererVersions(),
-      reason: "No inspected node was available for source capability checks",
+    // The root component has no owner, so the most telling node for source checks is a component something else rendered.
+    const handles = resolveSnapshot(snapshot.snapshotId, false, preferredEngine)?.sourceHandles;
+    const sampleNode = snapshot.nodes.find((node) => COMPONENT_TAGS.has(node.tag) && handles?.has(node.id))
+      || snapshot.nodes.find((node) => COMPONENT_TAGS.has(node.tag))
+      || snapshot.nodes[0];
+    const details = inspectNode(sampleNode.id, snapshot.snapshotId, null, preferredEngine);
+    const sourceCapability = getSourceCapability(details);
+    checks.inspect = {
+      status: details.__rdtError ? "failed" : "ok",
+      nodeId: sampleNode.id,
     };
-    if (firstNode) {
-      const details = inspectNode(firstNode.id, snapshot.snapshotId);
-      sourceCapability = getSourceCapability(details);
-      checks.inspect = {
-        status: details ? "ok" : "failed",
-        nodeId: firstNode.id,
-      };
-      checks.sourceReveal = {
-        status: sourceCapability.status,
-        available: sourceCapability.available,
-      };
-      if (!sourceCapability.available) {
-        runtimeWarnings.push(sourceCapability.reason);
-      }
+    checks.sourceReveal = {
+      status: sourceCapability.status,
+      available: sourceCapability.available,
+    };
+    if (!sourceCapability.available) {
+      runtimeWarnings.push(sourceCapability.reason);
+    }
+    if (!measuresComponentDuration) {
+      runtimeWarnings.push(PROFILER_STRUCTURAL_WARNING);
     }
 
-    runtimeWarnings.push(
-      hasDurationMetrics(liveMeasurementMode)
-        ? PROFILER_SOURCE_WARNING
-        : PROFILER_STRUCTURAL_WARNING,
-    );
-
+    const statuses = Object.values(checks).map((check) => check.status);
     return {
       ...engineMeta,
-      status: runtimeWarnings.length ? "partial" : "ok",
+      status: statuses.includes("failed") ? "failed" : (statuses.includes("partial") ? "partial" : "ok"),
       observationLevel: OBSERVED,
-      limitations: commonLimitations.snapshot.concat(commonLimitations.inspect, getProfilerLimitations(liveMeasurementMode)),
+      limitations,
       runtimeWarnings,
       checks,
       sourceCapability,
       recommendedWorkflow: [
-        "run tree get to capture a snapshotId",
+        "run tree outline for a compact component tree and its snapshotId",
         "reuse snapshotId for node search, inspect, highlight, and source reveal",
-        "start profiler before reproducing an interaction",
-        "prefer primaryUpdateCommitId or recommendedCommitIds over blindly trusting commit-1",
-        "use profiler commits, commit, ranked, and flamegraph for hotspot analysis",
+        "start the profiler, reproduce one interaction, then stop it",
+        "read profiler report first; use commit, ranked, and flamegraph only to drill down",
       ],
       recommendedProfilerWorkflow: [
         "start profiler",
         "reproduce exactly one interaction",
         "stop profiler",
-        "inspect primaryUpdateCommitId before drilling into commit-1",
-        "use profiler commits only when no update candidate is available",
+        "read profiler report for what rendered, why, and which renders were avoidable",
+        "export the profile before editing code, then compare it with a new profile after the change",
       ],
       recommendedCommitSelection: [
-        "prefer commits where commitKind is update",
+        "prefer primaryUpdateCommitId, the update commit with the most render work",
         "treat initial-mount commits as setup noise unless no update commit exists",
-        "treat mixed commits as secondary follow-up candidates",
       ],
       unsafeConclusions: [
-        "all matching nodes rerendered solely because they appear in the tree",
+        "a component is slow because it appears in the tree",
         "component-level timing is available when measurementMode is structural-only",
-        "engine selection should change solely because _debugSource is unavailable",
+        "development-build durations match production",
       ],
     };
   }
 
-  function flattenReasons(observedReasons, inferredReasons) {
-    return [...(observedReasons || []), ...(inferredReasons || [])];
+  function getChangedKeys(previous, next) {
+    const prev = previous && typeof previous === "object" ? previous : {};
+    const curr = next && typeof next === "object" ? next : {};
+    return Array.from(new Set(Object.keys(prev).concat(Object.keys(curr)))).filter((key) => {
+      return !Object.is(prev[key], curr[key]);
+    });
   }
 
-  function getReasonConfidence(observedReasons, inferredReasons, matchingConfidence) {
-    if ((observedReasons || []).length > 0) {
-      return matchingConfidence === "high" ? "high" : "medium";
-    }
-
-    if ((inferredReasons || []).length > 0) {
-      return matchingConfidence === "high" ? "medium" : "low";
-    }
-
-    return "low";
+  function getChangedHooks(previousFiber, fiber) {
+    const previousHooks = getHookNodes(previousFiber);
+    const changed = [];
+    getHookNodes(fiber).forEach((hook, index) => {
+      // Only hooks with an update queue can trigger a render; effects and memos change as a result of one.
+      if (hook.queue && !Object.is(previousHooks[index]?.memoizedState, hook.memoizedState)) {
+        changed.push(index);
+      }
+    });
+    return changed;
   }
 
-  function buildCommitDiff(previousCommit, currentCommit) {
-    const previousNodesByAnalyzer = new Map();
-    if (previousCommit) {
-      for (const [nodeId, meta] of Object.entries(previousCommit.nodeMetaById)) {
-        previousNodesByAnalyzer.set(meta.analyzerKey, {
-          nodeId,
-          meta,
-          details: previousCommit.nodeDetailsById[nodeId],
-          metrics: previousCommit.nodeMetricsById[nodeId],
+  function getChangedContexts(previousFiber, fiber) {
+    const changed = [];
+    let previous = previousFiber.dependencies?.firstContext || null;
+    let current = fiber.dependencies?.firstContext || null;
+    while (previous && current) {
+      if (!Object.is(previous.memoizedValue, current.memoizedValue)) {
+        const context = current.context;
+        changed.push(context?.displayName || context?._context?.displayName || "Context");
+      }
+      previous = previous.next;
+      current = current.next;
+    }
+    return changed;
+  }
+
+  function isMemoized(fiber) {
+    return fiber.tag === 14 || fiber.tag === 15 || fiber.return?.tag === 14;
+  }
+
+  function createAnalysis(fiber) {
+    return {
+      nodeId: getFiberId(fiber),
+      changed: false,
+      rendered: false,
+      mounted: false,
+      memoized: isMemoized(fiber),
+      rerenderReasons: [],
+      observedReasons: [],
+      inferredReasons: [],
+      reasonConfidence: "high",
+      changedPropKeys: [],
+      referenceOnlyPropKeys: [],
+      changedHookIndexes: [],
+      changedContextNames: [],
+      matchingConfidence: "high",
+    };
+  }
+
+  function analyzeMount(fiber) {
+    const analysis = createAnalysis(fiber);
+    analysis.changed = true;
+    analysis.mounted = true;
+    analysis.rendered = RENDERING_TAGS.has(fiber.tag);
+    analysis.observedReasons.push("mount");
+    analysis.rerenderReasons = analysis.observedReasons.slice();
+    return analysis;
+  }
+
+  function analyzeUpdate(previousFiber, fiber) {
+    const analysis = createAnalysis(fiber);
+
+    if (!RENDERING_TAGS.has(fiber.tag)) {
+      if (fiber.tag === 6) {
+        analysis.changedPropKeys = Object.is(previousFiber.memoizedProps, fiber.memoizedProps) ? [] : ["textContent"];
+      } else if (HOST_TAGS.has(fiber.tag)) {
+        // New handler or style identities never reach the DOM, so only value changes count for host nodes.
+        analysis.changedPropKeys = getChangedKeys(previousFiber.memoizedProps, fiber.memoizedProps).filter((key) => {
+          const previousValue = previousFiber.memoizedProps?.[key];
+          const value = fiber.memoizedProps?.[key];
+          if (key === "children" && (typeof previousValue === "object" || typeof value === "object")) {
+            return false;
+          }
+          return !isStructurallyEqual(previousValue, value);
         });
+      }
+      if (analysis.changedPropKeys.length) {
+        analysis.changed = true;
+        analysis.observedReasons.push("props-changed");
+        analysis.rerenderReasons = analysis.observedReasons.slice();
+      }
+      return analysis;
+    }
+
+    // PerformedWork is the flag React sets for DevTools whenever it actually called the component.
+    const flags = fiber.flags ?? fiber.effectTag ?? 0;
+    analysis.rendered = (flags & 1) === 1;
+    if (!analysis.rendered) {
+      return analysis;
+    }
+
+    analysis.changed = true;
+    analysis.changedPropKeys = getChangedKeys(previousFiber.memoizedProps, fiber.memoizedProps);
+    analysis.referenceOnlyPropKeys = analysis.changedPropKeys.filter((key) => {
+      return isStructurallyEqual(previousFiber.memoizedProps?.[key], fiber.memoizedProps?.[key]);
+    });
+    analysis.changedHookIndexes = getChangedHooks(previousFiber, fiber);
+    analysis.changedContextNames = getChangedContexts(previousFiber, fiber);
+
+    if (analysis.changedPropKeys.length) {
+      analysis.observedReasons.push("props-changed");
+    }
+    if (fiber.tag === 1 && !Object.is(previousFiber.memoizedState, fiber.memoizedState)) {
+      analysis.observedReasons.push("state-changed");
+    }
+    if (analysis.changedHookIndexes.length) {
+      analysis.observedReasons.push("hooks-changed");
+    }
+    if (analysis.changedContextNames.length) {
+      analysis.observedReasons.push("context-changed");
+    }
+    if (!analysis.observedReasons.length) {
+      analysis.inferredReasons.push("parent-render");
+      analysis.reasonConfidence = "medium";
+    }
+    analysis.rerenderReasons = analysis.observedReasons.concat(analysis.inferredReasons);
+    return analysis;
+  }
+
+  // Walks only the part of the tree React worked on. When a fiber still points at the same child as its
+  // previous version, React skipped everything below it.
+  function collectCommitWork(root) {
+    const work = new Map();
+
+    function visitMounted(fiber) {
+      work.set(getFiberId(fiber), analyzeMount(fiber));
+      for (let child = fiber.child; child; child = child.sibling) {
+        visitMounted(child);
       }
     }
 
-    const currentNodesByAnalyzer = new Map();
-    for (const [nodeId, meta] of Object.entries(currentCommit.nodeMetaById)) {
-      currentNodesByAnalyzer.set(meta.analyzerKey, {
-        nodeId,
-        meta,
-        details: currentCommit.nodeDetailsById[nodeId],
-        metrics: currentCommit.nodeMetricsById[nodeId],
-      });
+    function visitUpdated(fiber, previousFiber) {
+      work.set(getFiberId(fiber), analyzeUpdate(previousFiber, fiber));
+      visitChildren(fiber, previousFiber);
     }
 
+    function visitChildren(fiber, previousFiber) {
+      if (fiber.child === previousFiber?.child) {
+        return;
+      }
+      for (let child = fiber.child; child; child = child.sibling) {
+        if (child.alternate) {
+          visitUpdated(child, child.alternate);
+        } else {
+          visitMounted(child);
+        }
+      }
+    }
+
+    visitChildren(root.current, root.current.alternate);
+    return work;
+  }
+
+  function countEntries(values, labelKey) {
+    const counts = new Map();
+    for (const value of values) {
+      counts.set(value, (counts.get(value) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((left, right) => right[1] - left[1])
+      .slice(0, 10)
+      .map(([value, count]) => ({ [labelKey]: value, count }));
+  }
+
+  function buildCommitDiff(commit, work, previousNodeIds) {
+    const nodes = commit.treeSnapshot.nodes;
     const analysisById = {};
-    const mountedNodeIds = [];
-    const unmountedNodeIds = [];
     const changedNodeIds = [];
+    const mountedNodeIds = [];
     const reasonCounts = {
       mount: 0,
       unmount: 0,
@@ -1522,181 +2029,58 @@ export function runtimeBootstrap() {
       "context-changed": 0,
       "parent-render": 0,
     };
-    const propCounts = {};
-    const hookCounts = {};
-    const contextCounts = {};
+    let renderedComponentCount = 0;
 
-    for (const [nodeId, currentEntry] of Object.entries(currentCommit.nodeMetaById)) {
-      const previousEntry = previousNodesByAnalyzer.get(currentEntry.analyzerKey) || null;
-      const currentDetails = currentCommit.nodeDetailsById[nodeId];
-      const observedReasons = [];
-      const inferredReasons = [];
-      const changedPropKeys = [];
-      const changedHookIndexes = [];
-      const changedContextNames = [];
-      const matchingConfidence = previousEntry ? "high" : "medium";
-
-      if (!previousEntry) {
-        observedReasons.push("mount");
-        mountedNodeIds.push(nodeId);
-        reasonCounts.mount += 1;
-      } else {
-        const previousDetails = previousEntry.details;
-        const propDiffs = getTopLevelDiffKeys(previousDetails?.props, currentDetails?.props);
-        if (propDiffs.length) {
-          observedReasons.push("props-changed");
-          changedPropKeys.push(...propDiffs);
-          reasonCounts["props-changed"] += 1;
-          for (const key of propDiffs) {
-            propCounts[key] = (propCounts[key] || 0) + 1;
-          }
-        }
-
-        if (stableStringify(previousDetails?.state) !== stableStringify(currentDetails?.state)) {
-          observedReasons.push("state-changed");
-          reasonCounts["state-changed"] += 1;
-        }
-
-        const hookDiffs = getChangedHookIndexes(previousDetails?.hooks, currentDetails?.hooks);
-        if (hookDiffs.length) {
-          observedReasons.push("hooks-changed");
-          changedHookIndexes.push(...hookDiffs);
-          reasonCounts["hooks-changed"] += 1;
-          for (const index of hookDiffs) {
-            hookCounts[index] = (hookCounts[index] || 0) + 1;
-          }
-        }
-
-        const contextDiffs = getChangedContextNames(previousDetails?.context, currentDetails?.context);
-        if (contextDiffs.length) {
-          observedReasons.push("context-changed");
-          changedContextNames.push(...contextDiffs);
-          reasonCounts["context-changed"] += 1;
-          for (const name of contextDiffs) {
-            contextCounts[name] = (contextCounts[name] || 0) + 1;
-          }
-        }
+    for (const node of nodes) {
+      const analysis = work.get(node.id);
+      if (!analysis) {
+        continue;
       }
 
-      const rerenderReasons = flattenReasons(observedReasons, inferredReasons);
-      const changed = rerenderReasons.length > 0;
-      if (changed) {
-        changedNodeIds.push(nodeId);
+      analysisById[node.id] = { commitId: commit.commitId, ...analysis };
+      if (analysis.changed) {
+        changedNodeIds.push(node.id);
       }
-
-      analysisById[nodeId] = {
-        commitId: currentCommit.commitId,
-        nodeId,
-        changed,
-        rerenderReasons,
-        observedReasons,
-        inferredReasons,
-        reasonConfidence: getReasonConfidence(observedReasons, inferredReasons, matchingConfidence),
-        changedPropKeys,
-        changedHookIndexes,
-        changedContextNames,
-        matchingConfidence,
-      };
-    }
-
-    if (previousCommit) {
-      for (const [nodeId, previousMeta] of Object.entries(previousCommit.nodeMetaById)) {
-        if (!currentNodesByAnalyzer.has(previousMeta.analyzerKey)) {
-          unmountedNodeIds.push(nodeId);
-          reasonCounts.unmount += 1;
-        }
+      if (analysis.mounted) {
+        mountedNodeIds.push(node.id);
+      }
+      if (analysis.rendered && COMPONENT_TAGS.has(node.tag)) {
+        renderedComponentCount += 1;
+      }
+      for (const reason of analysis.rerenderReasons) {
+        reasonCounts[reason] += 1;
       }
     }
+
+    const currentNodeIds = new Set(nodes.map((node) => node.id));
+    const unmountedNodeIds = Array.from(previousNodeIds).filter((nodeId) => !currentNodeIds.has(nodeId));
+    reasonCounts.unmount = unmountedNodeIds.length;
 
     const changedNodeSet = new Set(changedNodeIds);
     const changedDescendantCounts = {};
-    const changedSubtreeRootIds = [];
-    const childrenById = {};
-    const nodesById = {};
-
-    for (const node of currentCommit.treeSnapshot.nodes) {
-      nodesById[node.id] = node;
-      if (!childrenById[node.id]) {
-        childrenById[node.id] = [];
-      }
+    for (const node of nodes.slice().sort((left, right) => right.depth - left.depth)) {
+      const total = (changedDescendantCounts[node.id] || 0) + (changedNodeSet.has(node.id) ? 1 : 0);
+      changedDescendantCounts[node.id] = total;
       if (node.parentId) {
-        childrenById[node.parentId] = childrenById[node.parentId] || [];
-        childrenById[node.parentId].push(node.id);
+        changedDescendantCounts[node.parentId] = (changedDescendantCounts[node.parentId] || 0) + total;
       }
     }
 
-    const nodesByDepth = currentCommit.treeSnapshot.nodes.slice().sort((left, right) => right.depth - left.depth);
-    for (const node of nodesByDepth) {
-      const childIds = childrenById[node.id] || [];
-      const childChangedCount = childIds.reduce((sum, childId) => sum + (changedDescendantCounts[childId] || 0), 0);
-      const selfChangedCount = changedNodeSet.has(node.id) ? 1 : 0;
-      changedDescendantCounts[node.id] = selfChangedCount + childChangedCount;
-    }
-
-    for (const node of currentCommit.treeSnapshot.nodes) {
-      const analysis = analysisById[node.id];
-      if (!analysis || analysis.observedReasons.length > 0 || !node.parentId) {
-        continue;
-      }
-
-      let ancestorId = node.parentId;
-      while (ancestorId) {
-        if (changedNodeSet.has(ancestorId)) {
-          analysis.inferredReasons.push("parent-render");
-          analysis.rerenderReasons = flattenReasons(analysis.observedReasons, analysis.inferredReasons);
-          analysis.reasonConfidence = getReasonConfidence(
-            analysis.observedReasons,
-            analysis.inferredReasons,
-            analysis.matchingConfidence,
-          );
-          analysis.changed = true;
-          changedNodeSet.add(node.id);
-          changedNodeIds.push(node.id);
-          reasonCounts["parent-render"] += 1;
-          break;
-        }
-
-        ancestorId = nodesById[ancestorId]?.parentId || null;
-      }
-    }
-
-    for (const node of currentCommit.treeSnapshot.nodes) {
-      const childIds = childrenById[node.id] || [];
-      const childChangedCount = childIds.reduce((sum, childId) => sum + (changedDescendantCounts[childId] || 0), 0);
-      const selfChangedCount = changedNodeSet.has(node.id) ? 1 : 0;
-      changedDescendantCounts[node.id] = selfChangedCount + childChangedCount;
-    }
-
-    for (const node of currentCommit.treeSnapshot.nodes) {
-      if (!changedNodeSet.has(node.id)) {
-        continue;
-      }
-
-      if (!node.parentId || !changedNodeSet.has(node.parentId)) {
-        changedSubtreeRootIds.push(node.id);
-      }
-    }
-
+    const changed = changedNodeIds.map((nodeId) => analysisById[nodeId]);
     return {
       nodeAnalysisById: analysisById,
       changedNodeIds,
       mountedNodeIds,
       unmountedNodeIds,
-      changedSubtreeRootIds,
+      renderedComponentCount,
+      changedSubtreeRootIds: nodes
+        .filter((node) => changedNodeSet.has(node.id) && !changedNodeSet.has(node.parentId))
+        .map((node) => node.id),
       changedDescendantCounts,
       reasonCounts,
-      topChangedProps: Object.entries(propCounts)
-        .sort((left, right) => right[1] - left[1])
-        .slice(0, 10)
-        .map(([key, count]) => ({ key, count })),
-      topChangedHooks: Object.entries(hookCounts)
-        .sort((left, right) => right[1] - left[1])
-        .slice(0, 10)
-        .map(([index, count]) => ({ index: Number(index), count })),
-      topChangedContexts: Object.entries(contextCounts)
-        .sort((left, right) => right[1] - left[1])
-        .slice(0, 10)
-        .map(([name, count]) => ({ name, count })),
+      topChangedProps: countEntries(changed.flatMap((entry) => entry.changedPropKeys), "key"),
+      topChangedHooks: countEntries(changed.flatMap((entry) => entry.changedHookIndexes), "index"),
+      topChangedContexts: countEntries(changed.flatMap((entry) => entry.changedContextNames), "name"),
     };
   }
 
@@ -1704,14 +2088,15 @@ export function runtimeBootstrap() {
     return Object.fromEntries(Array.from(map.entries()));
   }
 
-  function buildCommitEvent(rendererId, rootState, priorityLevel, liveTree) {
+  function buildCommitEvent(rendererId, rootState, priorityLevel, liveTree, work, previousNodeIds) {
     const commitId = "commit-" + state.profiler.nextCommitId++;
     const measurementMode = Array.from(liveTree.nodeMetrics.values()).some((metrics) => typeof metrics.actualDuration === "number")
       ? ACTUAL_DURATION
       : STRUCTURAL_ONLY;
     const engineMeta = buildResolvedEngineMetadata(state.profiler.enginePreference, state.profiler.selectedEngine);
 
-    return {
+    const rootDuration = rootState.root.current.actualDuration;
+    const commit = {
       engine: engineMeta.selectedEngine,
       engineMeta,
       enginePreference: state.profiler.enginePreference,
@@ -1731,18 +2116,19 @@ export function runtimeBootstrap() {
       },
       nodeDetailsById: serializeMap(liveTree.nodeDetails),
       nodeMetricsById: serializeMap(liveTree.nodeMetrics),
-      nodeMetaById: serializeMap(liveTree.nodeMeta),
-      nodeAnalysisById: {},
-      changedNodeIds: [],
-      mountedNodeIds: [],
-      unmountedNodeIds: [],
-      changedSubtreeRootIds: [],
-      changedDescendantCounts: {},
-      reasonCounts: {},
-      topChangedProps: [],
-      topChangedHooks: [],
-      topChangedContexts: [],
+      renderDuration: typeof rootDuration === "number" ? rootDuration : null,
     };
+    Object.assign(commit, buildCommitDiff(commit, work, previousNodeIds));
+
+    // React also times fibers it visited only to skip. That is bookkeeping, not render work.
+    for (const [nodeId, metrics] of Object.entries(commit.nodeMetricsById)) {
+      if (metrics.actualDuration != null && !commit.changedDescendantCounts[nodeId]) {
+        metrics.actualDuration = 0;
+        metrics.totalTime = 0;
+        metrics.selfTime = 0;
+      }
+    }
+    return commit;
   }
 
   function getCommitMeasurementMode(commit) {
@@ -1779,13 +2165,18 @@ export function runtimeBootstrap() {
       changedNodeCount: commit.changedNodeIds.length,
       ...classifyCommit(commit),
     }));
-    const recommendedCommitIds = commitClassifications
-      .filter((entry) => entry.isInteractionCandidate && entry.changedNodeCount > 0)
-      .map((entry) => entry.commitId);
+    const candidates = commitClassifications.filter((entry) => entry.isInteractionCandidate && entry.changedNodeCount > 0);
+    const commitsById = new Map(commitEvents.map((commit) => [commit.commitId, commit]));
+    const heaviest = candidates.slice().sort((left, right) => {
+      const leftCommit = commitsById.get(left.commitId);
+      const rightCommit = commitsById.get(right.commitId);
+      return (rightCommit.renderDuration || 0) - (leftCommit.renderDuration || 0)
+        || rightCommit.renderedComponentCount - leftCommit.renderedComponentCount;
+    })[0];
 
     return {
-      primaryUpdateCommitId: recommendedCommitIds.length ? recommendedCommitIds[recommendedCommitIds.length - 1] : null,
-      recommendedCommitIds,
+      primaryUpdateCommitId: heaviest ? heaviest.commitId : null,
+      recommendedCommitIds: candidates.map((entry) => entry.commitId),
       commitClassifications,
     };
   }
@@ -1802,6 +2193,8 @@ export function runtimeBootstrap() {
       nodeCount: commit.nodeCount,
       measurementMode: getCommitMeasurementMode(commit),
       changedNodeCount,
+      renderedComponentCount: commit.renderedComponentCount,
+      renderDuration: commit.renderDuration,
       mountedNodeCount: commit.mountedNodeIds.length,
       unmountedNodeCount: commit.unmountedNodeIds.length,
       changedSubtreeRootCount: commit.changedSubtreeRootIds.length,
@@ -1818,31 +2211,161 @@ export function runtimeBootstrap() {
       .map((commit) => ({
         ...(commit.engineMeta || buildResolvedEngineMetadata(commit.enginePreference, commit.selectedEngine || commit.engine)),
         ...getCommitObservation(getCommitMeasurementMode(commit), COMMIT_LIST_WARNING, [
-          SNAPSHOT_DIFF_LIMITATION,
+          REASON_LIMITATION,
         ]),
         ...getCommitSummary(commit),
       }));
   }
 
-  function summarizeReasonCounts(analysisById, changedNodeIds) {
-    const counts = {};
-    for (const nodeId of changedNodeIds) {
-      const reasons = analysisById[nodeId]?.rerenderReasons || [];
-      for (const reason of reasons) {
-        counts[reason] = (counts[reason] || 0) + 1;
+  function aggregateRenders(commits) {
+    const components = new Map();
+
+    for (const commit of commits) {
+      const nodesById = new Map(commit.treeSnapshot.nodes.map((node) => [node.id, node]));
+      for (const analysis of Object.values(commit.nodeAnalysisById)) {
+        const node = nodesById.get(analysis.nodeId);
+        if (!analysis.rendered || !COMPONENT_TAGS.has(node.tag)) {
+          continue;
+        }
+
+        if (!components.has(node.displayName)) {
+          components.set(node.displayName, {
+            displayName: node.displayName,
+            exampleNodeId: node.id,
+            exampleCommitId: commit.commitId,
+            instanceIds: new Set(),
+            renderCount: 0,
+            mountCount: 0,
+            avoidableRenderCount: 0,
+            selfTime: null,
+            memoized: analysis.memoized,
+            reasons: [],
+            changedProps: [],
+            referenceOnlyProps: [],
+            changedHooks: [],
+            changedContexts: [],
+          });
+        }
+
+        const entry = components.get(node.displayName);
+        entry.instanceIds.add(node.id);
+        entry.renderCount += 1;
+        entry.mountCount += analysis.mounted ? 1 : 0;
+        entry.reasons.push(...analysis.rerenderReasons);
+        entry.changedProps.push(...analysis.changedPropKeys);
+        entry.referenceOnlyProps.push(...analysis.referenceOnlyPropKeys);
+        entry.changedHooks.push(...analysis.changedHookIndexes);
+        entry.changedContexts.push(...analysis.changedContextNames);
+
+        // Nothing the component reads had a new value, so memoization with stable references would skip this render.
+        const ownInputsChanged = analysis.mounted
+          || analysis.changedHookIndexes.length > 0
+          || analysis.changedContextNames.length > 0
+          || analysis.observedReasons.includes("state-changed")
+          || analysis.changedPropKeys.length > analysis.referenceOnlyPropKeys.length;
+        entry.avoidableRenderCount += ownInputsChanged ? 0 : 1;
+
+        const selfTime = commit.nodeMetricsById[node.id]?.selfTime;
+        if (typeof selfTime === "number") {
+          entry.selfTime = (entry.selfTime || 0) + selfTime;
+        }
       }
     }
-    return counts;
+
+    return Array.from(components.values())
+      .map((entry) => {
+        const { instanceIds, ...rest } = entry;
+        return {
+          ...rest,
+          instanceCount: instanceIds.size,
+          selfTime: entry.selfTime == null ? null : Math.round(entry.selfTime * 100) / 100,
+          reasons: countEntries(entry.reasons, "reason"),
+          changedProps: countEntries(entry.changedProps, "key"),
+          referenceOnlyProps: countEntries(entry.referenceOnlyProps, "key"),
+          changedHooks: countEntries(entry.changedHooks, "index"),
+          changedContexts: countEntries(entry.changedContexts, "name"),
+        };
+      })
+      .sort((left, right) => (right.selfTime || 0) - (left.selfTime || 0) || right.renderCount - left.renderCount);
   }
 
-  function getProfilerCommitDetail(commitId) {
+  function describeFindings(components) {
+    // Memoization that does not work is a definite mistake, so it outranks components nobody tried to memoize.
+    return components
+      .filter((entry) => entry.avoidableRenderCount > 0)
+      .sort((left, right) => Number(right.memoized) - Number(left.memoized) || right.avoidableRenderCount - left.avoidableRenderCount)
+      .slice(0, 5)
+      .map((entry) => {
+        const unstable = entry.referenceOnlyProps.map((prop) => prop.key);
+        let suggestion;
+        if (!unstable.length) {
+          suggestion = "It re-rendered only because its parent did; wrapping it in memo would skip these renders.";
+        } else if (entry.memoized) {
+          suggestion = "It is memoized, but " + unstable.join(", ") + " got a new reference with the same value each time; stabilize them.";
+        } else {
+          suggestion = "It needs memo plus stable references for " + unstable.join(", ") + ".";
+        }
+        return {
+          kind: unstable.length ? "unstable-props" : "parent-render-only",
+          displayName: entry.displayName,
+          avoidableRenderCount: entry.avoidableRenderCount,
+          renderCount: entry.renderCount,
+          unstableProps: unstable,
+          suggestion,
+        };
+      });
+  }
+
+  function profilerReport(profileId, limit) {
+    const record = profileId ? getStoredProfilerRecord(profileId) : getCurrentProfilerRecord();
+    if (!record) {
+      return getProfileNotFoundError(profileId);
+    }
+    if (!record.profileId) {
+      return getNoProfileError();
+    }
+
+    const { summary } = record;
+    const commits = record.events.filter((event) => event.eventType === COMMIT);
+    const components = aggregateRenders(commits);
+    const maxItems = limit == null ? 15 : limit;
+    const runtimeWarnings = summary.runtimeWarnings.filter((warning) => warning !== PROFILER_FOLLOWUP_WARNING);
+    if (!commits.length) {
+      runtimeWarnings.push("No commits were recorded, so the interaction did not update React state while the profiler was active.");
+    }
+
+    return {
+      ...buildResolvedEngineMetadata(record.enginePreference, record.selectedEngine),
+      observationLevel: summary.measurementMode === ACTUAL_DURATION ? OBSERVED : INFERRED,
+      limitations: summary.limitations.concat([
+        REASON_LIMITATION,
+        "avoidable renders compare props structurally with a bounded budget; functions count as equal when their source text matches, even if they close over different values",
+      ]),
+      runtimeWarnings,
+      profileId: record.profileId,
+      active: summary.active,
+      measurementMode: summary.measurementMode,
+      commitCount: summary.commitCount,
+      primaryUpdateCommitId: summary.primaryUpdateCommitId,
+      renderDuration: commits.reduce((sum, commit) => sum + (commit.renderDuration || 0), 0),
+      renderedComponentCount: summary.renderedComponentCount,
+      componentTypeCount: components.length,
+      truncated: components.length > maxItems,
+      components: components.slice(0, maxItems),
+      findings: describeFindings(components),
+    };
+  }
+
+  function getProfilerCommitDetail(commitId, limit) {
     const commit = getProfilerCommit(commitId);
     if (!commit) {
       return getCommitNotFoundError(commitId);
     }
 
-    const changedNodes = commit.changedNodeIds.map((nodeId) => {
-      const node = commit.treeSnapshot.nodes.find((entry) => entry.id === nodeId);
+    const nodesById = new Map(commit.treeSnapshot.nodes.map((node) => [node.id, node]));
+    const listedNodeIds = limit == null ? commit.changedNodeIds : commit.changedNodeIds.slice(0, limit);
+    const changedNodes = listedNodeIds.map((nodeId) => {
+      const node = nodesById.get(nodeId);
       const analysis = commit.nodeAnalysisById[nodeId] || {};
       return {
         id: nodeId,
@@ -1853,6 +2376,7 @@ export function runtimeBootstrap() {
         inferredReasons: analysis.inferredReasons || [],
         reasonConfidence: analysis.reasonConfidence || "low",
         changedPropKeys: analysis.changedPropKeys || [],
+        referenceOnlyPropKeys: analysis.referenceOnlyPropKeys || [],
         changedHookIndexes: analysis.changedHookIndexes || [],
         changedContextNames: analysis.changedContextNames || [],
         metrics: commit.nodeMetricsById[nodeId] || null,
@@ -1864,23 +2388,27 @@ export function runtimeBootstrap() {
       ...(commit.engineMeta || buildResolvedEngineMetadata(commit.enginePreference, commit.selectedEngine || commit.engine)),
       ...getCommitObservation(getCommitMeasurementMode(commit), COMMIT_DETAIL_WARNING, [
         COMMIT_DETAIL_WARNING,
-        SNAPSHOT_DIFF_LIMITATION,
+        REASON_LIMITATION,
       ]),
       ...getCommitSummary(commit),
-      changedNodeIds: commit.changedNodeIds,
-      mountedNodeIds: commit.mountedNodeIds,
-      unmountedNodeIds: commit.unmountedNodeIds,
-      changedSubtreeRootIds: commit.changedSubtreeRootIds,
+      ...(limit == null
+        ? {
+            changedNodeIds: commit.changedNodeIds,
+            mountedNodeIds: commit.mountedNodeIds,
+            unmountedNodeIds: commit.unmountedNodeIds,
+            changedSubtreeRootIds: commit.changedSubtreeRootIds,
+          }
+        : {}),
       changedNodes,
+      truncated: listedNodeIds.length < commit.changedNodeIds.length,
       topChangedProps: commit.topChangedProps || [],
       topChangedHooks: commit.topChangedHooks || [],
       topChangedContexts: commit.topChangedContexts || [],
       safeConclusions: [
-        "these nodes changed across adjacent commit snapshots",
-        "props/state/hooks/context diffs indicate likely rerender reasons",
+        "components listed here rendered during this commit",
+        "nodes missing from this list were skipped by React",
       ],
       unsafeConclusions: [
-        "all descendants rerendered unless directly indicated by changed node data",
         "duration-based ordering is precise when measurementMode is structural-only",
       ],
     };
@@ -2013,7 +2541,7 @@ export function runtimeBootstrap() {
       ...(commit.engineMeta || buildResolvedEngineMetadata(commit.enginePreference, commit.selectedEngine || commit.engine)),
       ...getCommitObservation(measurementMode, COMMIT_RANKING_WARNING, [
         RANKING_FALLBACK_LIMITATION,
-        SNAPSHOT_DIFF_LIMITATION,
+        REASON_LIMITATION,
       ]),
       commitId,
       measurementMode,
@@ -2081,7 +2609,7 @@ export function runtimeBootstrap() {
       ...(commit.engineMeta || buildResolvedEngineMetadata(commit.enginePreference, commit.selectedEngine || commit.engine)),
       ...getCommitObservation(getCommitMeasurementMode(commit), COMMIT_FLAMEGRAPH_WARNING, [
         FLAMEGRAPH_FALLBACK_LIMITATION,
-        SNAPSHOT_DIFF_LIMITATION,
+        REASON_LIMITATION,
       ]),
       commitId,
       measurementMode: getCommitMeasurementMode(commit),
@@ -2100,20 +2628,23 @@ export function runtimeBootstrap() {
       return;
     }
 
-    const liveTree = collectLiveTree(state.profiler.enginePreference);
-    const commit = buildCommitEvent(rendererId, rootState, priorityLevel, liveTree);
-    const previousCommit = getCommitEvents().slice(-1)[0] || null;
-    const diff = buildCommitDiff(previousCommit, commit);
-    commit.nodeAnalysisById = diff.nodeAnalysisById;
-    commit.changedNodeIds = diff.changedNodeIds;
-    commit.mountedNodeIds = diff.mountedNodeIds;
-    commit.unmountedNodeIds = diff.unmountedNodeIds;
-    commit.changedSubtreeRootIds = diff.changedSubtreeRootIds;
-    commit.changedDescendantCounts = diff.changedDescendantCounts;
-    commit.reasonCounts = diff.reasonCounts;
-    commit.topChangedProps = diff.topChangedProps;
-    commit.topChangedHooks = diff.topChangedHooks;
-    commit.topChangedContexts = diff.topChangedContexts;
+    if (getCommitEvents().length >= MAX_PROFILER_COMMITS) {
+      state.profiler.droppedCommitCount += 1;
+      return;
+    }
+
+    const work = collectCommitWork(root);
+    const previous = getCommitEvents().slice(-1)[0] || null;
+    const reuse = previous
+      ? { work, previous, previousNodes: new Map(previous.treeSnapshot.nodes.map((node) => [node.id, node])) }
+      : { work, previous: { nodeDetailsById: {} }, previousNodes: new Map() };
+    const liveTree = collectLiveTree(state.profiler.enginePreference, reuse);
+    const commit = buildCommitEvent(rendererId, rootState, priorityLevel, liveTree, work, state.profiler.knownNodeIds);
+    state.profiler.knownNodeIds = new Set(liveTree.nodes.map((node) => node.id));
+    state.profiler.sourceHandles.set(commit.commitId, {
+      sourceHandles: liveTree.sourceHandles,
+      definitionHandles: liveTree.definitionHandles,
+    });
     state.profiler.events.push(commit);
   }
 
@@ -2128,7 +2659,12 @@ export function runtimeBootstrap() {
     return rendererId;
   };
   hook.onCommitFiberRoot = function onCommitFiberRoot(rendererId, root, priorityLevel) {
-    recordCommit(rendererId, root, priorityLevel);
+    try {
+      recordCommit(rendererId, root, priorityLevel);
+    } catch (error) {
+      // React swallows hook errors, so keep the reason where the profiler can report it.
+      state.profiler.captureError = String(error?.message || error);
+    }
   };
   hook.onCommitFiberUnmount = hook.onCommitFiberUnmount || function onCommitFiberUnmount() {};
   hook.sub = hook.sub || function sub() {
@@ -2153,12 +2689,15 @@ export function runtimeBootstrap() {
       return buildEngineMetadata(preferredEngine);
     },
     collectTree,
-    peekTree,
+    describeTree,
+    countComponents,
+    treeOutline,
     inspectNode,
     searchNodes,
     highlightNode,
     pickNode,
     startProfiler(profileId, preferredEngine) {
+      const discarded = state.profiler.active ? state.profiler.profileId : null;
       state.profiler.active = true;
       state.profiler.profileId = profileId;
       state.profiler.enginePreference = normalizeEnginePreference(preferredEngine);
@@ -2167,9 +2706,30 @@ export function runtimeBootstrap() {
       state.profiler.stoppedAt = null;
       state.profiler.events = [];
       state.profiler.nextCommitId = 1;
-      return summarizeProfiler();
+      state.profiler.droppedCommitCount = 0;
+      state.profiler.captureError = null;
+      state.profiler.sourceHandles = new Map();
+      // Components already on the page are the baseline, so the first commit reports updates instead of mounts.
+      state.profiler.knownNodeIds = new Set();
+      visitLiveFibers((fiber) => {
+        state.profiler.knownNodeIds.add(getFiberId(fiber));
+      });
+      const summary = summarizeProfiler();
+      if (discarded) {
+        summary.runtimeWarnings.push("Profile \"" + discarded + "\" was still recording and has been discarded.");
+      }
+      return summary;
     },
     stopProfiler() {
+      if (!state.profiler.active) {
+        return createRuntimeError(
+          "profiler-not-active",
+          state.profiler.profileId
+            ? "The profiler is already stopped."
+            : "The profiler is not recording on this page. A page reload discards an active recording.",
+          { lastProfileId: state.profiler.profileId },
+        );
+      }
       state.profiler.active = false;
       state.profiler.stoppedAt = new Date().toISOString();
       const record = getCurrentProfilerRecord();
@@ -2181,7 +2741,7 @@ export function runtimeBootstrap() {
       if (!record) {
         return getProfileNotFoundError(profileId);
       }
-      return record;
+      return record.profileId ? record : getNoProfileError();
     },
     profilerProfile(profileId) {
       const record = getStoredProfilerRecord(profileId);
@@ -2192,6 +2752,10 @@ export function runtimeBootstrap() {
     profilerRanked: rankProfilerCommit,
     profilerFlamegraph: flamegraphProfilerCommit,
     profilerSummary: summarizeProfiler,
+    profilerReport,
+    isProfilerActive() {
+      return state.profiler.active;
+    },
     treeStats,
     revealSource,
     doctor,

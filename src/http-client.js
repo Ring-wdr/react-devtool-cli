@@ -5,6 +5,12 @@ import { readMetadata } from "./session-store.js";
 
 export const DEFAULT_SESSION_REQUEST_TIMEOUT_MS = 30000;
 
+// The session enforces its own deadline for page work. The request has to outlive it, otherwise the
+// caller gets a generic request timeout instead of the reason.
+export function getRequestTimeoutMs(operationTimeoutMs) {
+  return Math.max(DEFAULT_SESSION_REQUEST_TIMEOUT_MS, Number(operationTimeoutMs ?? 0) + 10000);
+}
+
 export async function requestSession(sessionName, action, payload = {}, options = {}) {
   const metadata = options.metadata ?? await readMetadata(sessionName);
   const timeoutMs = options.timeoutMs == null
@@ -42,6 +48,7 @@ export async function requestSession(sessionName, action, payload = {}, options 
               reject(
                 new CliError(parsed.error?.message ?? "Session request failed", {
                   code: parsed.error?.code ?? "session-request-failed",
+                  details: parsed.error?.details,
                 }),
               );
               return;

@@ -50,6 +50,7 @@ Do not claim that one engine measures more than the other. If the engines are ev
 - `nodeCountMeaning` is `live-tree-size-at-commit`.
 - `profiler start` accepts `--profile-id` to assign a custom identifier.
 - `profiler compare` works with in-memory profile ids or exported `.jsonl` / `.jsonl.gz` files.
+- Every commit carries `renderedComponentCount`. `profiler compare` uses its absence to recognize profiles from before 0.3.0 and rejects them with `outdated-profile`.
 - `profiler export` writes NDJSON with optional gzip compression (`--compress`).
 - `node inspect --commit <commitId>` reads the node as it was in that commit.
 - React leaves old durations on fibers it skipped, and also times fibers it only visited. Both are reported as 0.

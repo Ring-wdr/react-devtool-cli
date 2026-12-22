@@ -31,6 +31,7 @@ function createProfile(profileId, renderedRows) {
       commitId: "commit-1",
       timestamp: "2026-01-01T00:00:00.000Z",
       renderDuration: rendered.size,
+      renderedComponentCount: rendered.size,
       nodeCount: 6,
       reasonCounts: { "props-changed": renderedRows },
       changedNodeIds: [...rendered],
@@ -89,6 +90,34 @@ describe("compareProfiles", () => {
     assert.deepEqual(result.renderDuration, { left: 6, right: 2, delta: -4 });
     assert.deepEqual(result.renderCountDeltas, [{ displayName: "Row", left: 5, right: 1, delta: -4 }]);
     assert.deepEqual(result.topReasonDeltas[0], { reason: "props-changed", left: 5, right: 1, delta: -4 });
+  });
+
+  test("rejects profiles from versions that did not record renders, on either side", async () => {
+    const outdated = createProfile("old", 5);
+    for (const commit of outdated.events) {
+      delete commit.renderedComponentCount;
+      delete commit.renderDuration;
+      for (const analysis of Object.values(commit.nodeAnalysisById)) {
+        delete analysis.rendered;
+      }
+    }
+    const { outputPath } = await writeProfilerExport("app", outdated, { output: path.join(directory, "old.jsonl") });
+    const file = await parseProfilerExportFile(outputPath);
+    const current = createProfile("new", 1);
+
+    assert.throws(() => compareProfiles(file, current), (error) => {
+      assert.equal(error.code, "outdated-profile");
+      assert.ok(error.message.includes(outputPath), "names the profile to record again");
+      assert.match(error.hint, /Record/);
+      return true;
+    });
+    assert.throws(() => compareProfiles(current, file), { code: "outdated-profile" });
+    assert.throws(() => compareProfiles(file, file), { code: "outdated-profile" });
+  });
+
+  test("a recording without commits is a valid profile with no renders", () => {
+    const idle = { ...createProfile("idle", 0), events: [] };
+    assert.deepEqual(compareProfiles(createProfile("before", 5), idle).renderedComponentCount, { left: 6, right: 0, delta: -6 });
   });
 
   test("identical profiles have no deltas", () => {

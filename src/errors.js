@@ -15,6 +15,7 @@ const HINTS = {
   "navigation-failed": "Make sure the dev server is running and the URL is reachable from this machine.",
   "node-not-found": "Look the node up again with `rdt node search <name>` and use the snapshotId from that response.",
   "not-react-app": "Confirm the URL renders React, wait for it with `rdt interact wait --component <Name>`, or check `rdt page logs` for a startup error.",
+  "outdated-profile": "Record the interaction again with this version. If it is a baseline, go back to the code from before the change first. Close sessions opened by the earlier version.",
   "page-closed": "The page or browser is gone. Close this session and open a new one.",
   "pick-timeout": "Nobody clicked a React element in time. Picking needs a visible browser (--headless=false); otherwise use `rdt node search`.",
   "playwright-version-mismatch": "Set RDT_PLAYWRIGHT_PATH to the entry file of a Playwright install with the server's version.",

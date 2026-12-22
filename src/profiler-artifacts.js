@@ -230,7 +230,20 @@ function describeDelta(left, right) {
   return { left, right, delta: right - left };
 }
 
+// Versions before 0.3.0 did not record which components rendered. Counting that as zero renders would
+// make every change look like a regression.
+function assertRecordsRenders(profile) {
+  if (getCommitEvents(profile.events).some((commit) => typeof commit.renderedComponentCount !== "number")) {
+    throw new CliError(
+      `Profile ${profile.sourceRef ?? profile.profileId} was recorded by a version of rdt before 0.3.0, which did not record which components rendered.`,
+      { code: "outdated-profile" },
+    );
+  }
+}
+
 export function compareProfiles(left, right) {
+  assertRecordsRenders(left);
+  assertRecordsRenders(right);
   const leftAggregates = aggregateProfilerEvents(left.events);
   const rightAggregates = aggregateProfilerEvents(right.events);
   const leftSummary = left.summary || buildProfilerArtifactSummary(left.profileId, left.events);

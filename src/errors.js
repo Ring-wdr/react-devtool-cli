@@ -9,6 +9,7 @@ const HINTS = {
   "commit-not-found": "List available commits with `rdt profiler commits`. Commits are discarded when a new profile starts or the page reloads.",
   "connect-failed": "Check that the Playwright server is running and that the wsEndpoint includes its full path.",
   "interact-timeout": "Check the target with `rdt tree outline`, or take a look at the page state. Raise --timeout-ms if the element appears late.",
+  "invalid-profile-file": "Pass a file written by `rdt profiler export`. If the export was interrupted, record and export the profile again.",
   "missing-playwright": "Install it with `npm install playwright`, or set RDT_PLAYWRIGHT_PATH to a resolvable module entry.",
   "missing-session": "Pass --session <name>. It may be omitted only when exactly one session is running; see `rdt session list`.",
   "navigation-failed": "Make sure the dev server is running and the URL is reachable from this machine.",

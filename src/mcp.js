@@ -68,8 +68,10 @@ export function createToolDefinitions(openedSessions = new Set()) {
       inputSchema: buildInputSchema(command),
       annotations: {
         readOnlyHint: Boolean(command.readOnly),
-        destructiveHint: false,
-        openWorldHint: false,
+        // A click can delete data in the app, and closing or reloading discards live state and profiles.
+        destructiveHint: !command.readOnly && !command.additive,
+        // The browser can be on any site, and results contain whatever that site renders.
+        openWorldHint: true,
       },
     },
     async handler(args) {

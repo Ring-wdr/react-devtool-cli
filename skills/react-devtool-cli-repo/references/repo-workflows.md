@@ -33,7 +33,7 @@ RDT_TEST_BIN=dist/bin/rdt.js npm run test:e2e
 ## Add a command
 
 1. Add an entry to `COMMANDS` in `src/commands.js`. Parsing, help, `rdt commands`, and validation follow from it.
-2. Set `readOnly` if it does not change the page or files. Set `mcp` only if an agent needs it in a normal loop, because every tool costs context in each request.
+2. Set `readOnly` if it does not change the page or files, or `additive` if it cannot discard or overwrite anything. MCP clients treat every other command as potentially destructive. Set `mcp` only if an agent needs it in a normal loop, because every tool costs context in each request.
 3. Handle the action in `src/session-server.js`, and in the runtime script if it reads React.
 4. Test it, then document it in the README and in `skills/react-devtool-cli`. `test/unit/docs.test.js` checks that documented commands parse.
 

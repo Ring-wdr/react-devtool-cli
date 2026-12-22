@@ -253,6 +253,7 @@ These changes can affect scripts:
 - Unknown options and invalid values fail. They used to be ignored.
 - Option values are passed on as typed. `--text 007` types `007`, and `--text ""` clears the field.
 - Inspecting a missing node, stopping a profiler that is not running, and an unanswered `node pick` are errors. They used to return `null` or an empty result.
+- `profiler compare` rejects damaged or unrelated files with `invalid-profile-file`. An unrelated JSON file used to compare as a profile without commits.
 - `session open` refuses a name that is already running. Pass `--replace` to take it over.
 - Snapshot ids look like `snapshot-<load>-<n>`. Treat them as opaque.
 - Profiler reasons cover components React really ran. Skipped components are no longer reported as changed.

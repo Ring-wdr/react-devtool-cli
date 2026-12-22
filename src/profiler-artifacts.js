@@ -56,8 +56,16 @@ export async function parseProfilerExportFile(filePath) {
   } catch (error) {
     throw new CliError(`Profile file could not be read: ${error.message}`, { code: "profile-file-unreadable" });
   }
+  const invalidFile = (reason) => new CliError(`${resolvedPath} is not a profile exported by rdt: ${reason}`, {
+    code: "invalid-profile-file",
+  });
   const isGzip = raw[0] === 0x1f && raw[1] === 0x8b;
-  const contents = isGzip ? gunzipSync(raw).toString("utf8") : raw.toString("utf8");
+  let contents;
+  try {
+    contents = (isGzip ? gunzipSync(raw) : raw).toString("utf8");
+  } catch (error) {
+    throw invalidFile(`it could not be decompressed (${error.message}).`);
+  }
   const events = [];
   let profileId = null;
   let summary = null;
@@ -72,7 +80,11 @@ export async function parseProfilerExportFile(filePath) {
     try {
       parsed = JSON.parse(line);
     } catch {
-      throw new CliError(`${resolvedPath} is not a profile exported by rdt.`, { code: "invalid-profile-file" });
+      throw invalidFile("it contains a line that is not JSON.");
+    }
+    // Without this check an unrelated file would compare as a profile in which nothing rendered.
+    if (!parsed?.profileId) {
+      throw invalidFile("it contains a record without a profile id.");
     }
     profileId = profileId || parsed.profileId || null;
     if (parsed.recordType === "summary" || parsed.summary) {
@@ -88,6 +100,10 @@ export async function parseProfilerExportFile(filePath) {
     if (parsed.payload) {
       events.push(parsed.payload);
     }
+  }
+
+  if (!profileId) {
+    throw invalidFile("it is empty.");
   }
 
   const fallbackSummary = buildProfilerArtifactSummary(profileId, events);

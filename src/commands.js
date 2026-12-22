@@ -1,5 +1,9 @@
 // The single definition of every rdt command. The CLI parser, help output, `rdt commands`, and the MCP server
 // are all generated from this list, so they cannot drift apart.
+//
+// readOnly: changes neither the page nor any file.
+// additive: changes something, but cannot discard or overwrite anything. MCP clients are told that every other
+// command may be destructive, so that they can ask a person first.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -406,6 +410,7 @@ export const COMMANDS = [
   {
     path: ["profiler", "stop"],
     summary: "Stop recording and return the profile summary",
+    additive: true,
     options: { session: SESSION },
     mcp: { name: "profiler_stop" },
     run: (input) => send(input, "profiler.stop"),

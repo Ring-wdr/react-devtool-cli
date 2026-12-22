@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { gzipSync } from "node:zlib";
 
 import { compareProfiles, parseProfilerExportFile, writeProfilerExport } from "../../src/profiler-artifacts.js";
 
@@ -60,6 +61,24 @@ describe("profile files", () => {
     const foreign = path.join(directory, "notes.txt");
     await fs.writeFile(foreign, "hello");
     await assert.rejects(parseProfilerExportFile(foreign), { code: "invalid-profile-file" });
+  });
+
+  test("damaged and unrelated files never pass as a profile without renders", async () => {
+    const compressed = gzipSync(JSON.stringify({ profileId: "p", recordType: "summary", summary: {} }));
+    const corrupt = Buffer.from(compressed);
+    corrupt[14] ^= 0xff;
+    const files = {
+      "truncated.jsonl.gz": compressed.subarray(0, 20),
+      "corrupt.jsonl.gz": corrupt,
+      "empty.jsonl": "",
+      "package.json": JSON.stringify({ name: "app" }),
+      "null.jsonl": "null\n",
+    };
+    for (const [name, contents] of Object.entries(files)) {
+      const file = path.join(directory, name);
+      await fs.writeFile(file, contents);
+      await assert.rejects(parseProfilerExportFile(file), { code: "invalid-profile-file" }, name);
+    }
   });
 });
 
